@@ -1,4 +1,4 @@
-import os
+\import os
 import io
 import re
 import json
@@ -29,7 +29,9 @@ _CACHE_TTL_SECONDS = 900.0
 
 BLOCKED_IMG_WORDS = [
     "waheguru", "onkar", "punjabi", "gurpurab", "sikh", "golden-temple",
-    "guardian", "season", "poster"
+    "guardian", "season", "poster", "angel", "clipart", "vector",
+    "pngtree", "vecteezy", "dreamstime", "istockphoto", "shutterstock",
+    "depositphotos", "alamy", "123rf", "freepik"
 ]
 
 
@@ -268,10 +270,12 @@ def _extract_core_subject(query: str) -> str:
 def _build_image_queries(query: str) -> list[str]:
     base_q = (query or "").strip()
     core = _extract_core_subject(base_q)
-    queries = [base_q]
-    if core and core.lower() != base_q.lower():
-        queries.append(f"{core} photo")
-        queries.append(f"{core} wikipedia")
+    queries = []
+    if core:
+        queries.append(f"{core} nature landscape")
+        queries.append(f"{core} photograph")
+    if base_q and base_q.lower() not in [q.lower() for q in queries]:
+        queries.append(base_q)
     return list(dict.fromkeys([q for q in queries if q]))
 
 
