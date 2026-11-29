@@ -25,6 +25,23 @@ BLOCKED_IMG_WORDS = [
     "coin", "badge", "pineapple", "can", "guardian", "season", "poster", "angel"
 ]
 
+CURATED_TOPIC_IMAGES = {
+    "good morning": [
+        "https://images.unsplash.com/photo-1470252649378-9c29740c9fa8?auto=format&fit=crop&w=800&q=80",
+        "https://images.unsplash.com/photo-1500530855697-b586d89ba3ee?auto=format&fit=crop&w=800&q=80",
+        "https://images.unsplash.com/photo-1495474472287-4d71bcdd2085?auto=format&fit=crop&w=800&q=80",
+        "https://images.unsplash.com/photo-1506744038136-46273834b3fb?auto=format&fit=crop&w=800&q=80",
+        "https://images.unsplash.com/photo-1464822759023-fed622ff2c3b?auto=format&fit=crop&w=800&q=80",
+    ],
+    "good evening": [
+        "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=800&q=80",
+        "https://images.unsplash.com/photo-1495616811223-4d98c6e9c869?auto=format&fit=crop&w=800&q=80",
+        "https://images.unsplash.com/photo-1472214103451-9374bd1c798e?auto=format&fit=crop&w=800&q=80",
+        "https://images.unsplash.com/photo-1500382017468-9049fed747ef?auto=format&fit=crop&w=800&q=80",
+        "https://images.unsplash.com/photo-1518837695005-2083093ee35b?auto=format&fit=crop&w=800&q=80",
+    ],
+}
+
 
 def is_safe_select_sql(sql_query: str) -> tuple[bool, str]:
     """Allow only safe read-only SELECT queries on PostgreSQL"""
@@ -208,13 +225,12 @@ def _is_valid_image_url(url: str, title: str = "", blocked_words: list[str] | No
     if blocked_words and any(bw in u_low or bw in t_low for bw in blocked_words):
         return False
 
-    path_only = u_low.split("?", 1)[0]
     bad_exts = (".svg", ".gif", ".php", ".asp", ".aspx", ".html", ".htm")
+    path_only = u_low.split("?", 1)[0]
     if path_only.endswith(bad_exts):
         return False
 
-    valid_exts = (".jpg", ".jpeg", ".png", ".webp")
-    return path_only.endswith(valid_exts)
+    return True
 
 
 def _build_image_queries(query: str) -> list[str]:
@@ -232,6 +248,16 @@ def _build_image_queries(query: str) -> list[str]:
             "golden hour sunset nature",
         ]
     return [query]
+
+
+def _get_curated_images(query: str, exclude: set[str] | None = None) -> list[str]:
+    q_low = (query or "").strip().lower()
+    excluded = exclude or set()
+    for key, urls in CURATED_TOPIC_IMAGES.items():
+        if key in q_low:
+            fresh = [u for u in urls if u not in excluded]
+            return (fresh or urls)[:3]
+    return []
 
 
 def search_internet(query: str, wiki_topic: str = "") -> dict:
@@ -264,17 +290,20 @@ def search_internet(query: str, wiki_topic: str = "") -> dict:
                         pass
 
             if is_pure_image_req or "image" in q_low or "photo" in q_low:
-                search_queries = _build_image_queries(query)
-                for sq in search_queries:
-                    for img in ddgs.images(sq, region="in-en", safesearch="on", max_results=12):
-                        url = (img.get("image") or "").strip()
-                        title = img.get("title") or ""
-                        if _is_valid_image_url(url, title, BLOCKED_IMG_WORDS) and url not in image_urls:
-                            image_urls.append(url)
+                curated = _get_curated_images(query)
+                if curated:
+                    image_urls = curated
+                else:
+                    for sq in _build_image_queries(query):
+                        for img in ddgs.images(sq, region="in-en", safesearch="on", max_results=12):
+                            url = (img.get("image") or "").strip()
+                            title = img.get("title") or ""
+                            if _is_valid_image_url(url, title, BLOCKED_IMG_WORDS) and url not in image_urls:
+                                image_urls.append(url)
+                            if len(image_urls) >= 3:
+                                break
                         if len(image_urls) >= 3:
                             break
-                    if len(image_urls) >= 3:
-                        break
     except Exception as e:
         print(f"DDGS warning: {e}")
 
@@ -290,11 +319,17 @@ def search_internet(query: str, wiki_topic: str = "") -> dict:
 
 def regenerate_web_images(query: str, exclude_urls: list) -> list:
     """Fetch alternative fresh images excluding previously shown URLs"""
-    new_images = []
+    clean_query = (query or "").strip() or "beautiful nature landscape sunrise"
     excluded = set(exclude_urls or [])
+
+    curated = _get_curated_images(clean_query, excluded)
+    if curated:
+        return curated
+
+    new_images = []
     try:
         with DDGS() as ddgs:
-            for sq in _build_image_queries(query):
+            for sq in _build_image_queries(clean_query):
                 for img in ddgs.images(sq, region="in-en", safesearch="on", max_results=12):
                     url = (img.get("image") or "").strip()
                     title = img.get("title") or ""
