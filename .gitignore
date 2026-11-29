@@ -1,0 +1,9 @@
+.venv/
+__pycache__/
+*.pyc
+.env
+chat_sessions.json
+user_profile.json
+test_sample.mp4
+*.mp4
+*.mp3

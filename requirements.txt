@@ -1,0 +1,17 @@
+fastapi
+uvicorn
+python-multipart
+pydantic
+streamlit
+requests
+groq
+python-dotenv
+sqlalchemy
+psycopg2-binary
+ddgs
+gTTS
+pypdf
+rapidocr-onnxruntime
+rembg
+onnxruntime
+pillow
