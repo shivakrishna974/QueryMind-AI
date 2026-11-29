@@ -1,0 +1,587 @@
+import os
+import random
+import urllib.parse
+import requests
+from flask import Flask, request, render_template_string, session, redirect, url_for, Response
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-secret-key-2026")
+
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+POLLINATIONS_API_KEY = os.environ.get(
+    "POLLINATIONS_API_KEY", "sk_LtbEBcuxcVZZlQcQJgLRIcibEBatMbBJ"
+).strip()
+
+TPL = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>QueryMind AI</title>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: #ffffff;
+    color: #1f2937;
+    display: flex;
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+
+  /* Sidebar */
+  .sidebar {
+    width: 265px;
+    background: #f8fafc;
+    border-right: 1px solid #e5e7eb;
+    padding: 20px 16px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    flex-shrink: 0;
+    transition: transform 0.25s ease;
+    z-index: 100;
+  }
+  .brand-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 18px;
+  }
+  .brand-title {
+    font-size: 18px;
+    font-weight: 700;
+    color: #111827;
+    display: flex;
+    align-items: center;
+    gap: 8px;
+  }
+  .close-sidebar {
+    display: none;
+    background: none;
+    border: none;
+    font-size: 20px;
+    cursor: pointer;
+    color: #6b7280;
+  }
+  .new-chat-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    padding: 10px 14px;
+    background: #ffffff;
+    border: 1px solid #e5e7eb;
+    border-radius: 10px;
+    color: #374151;
+    font-size: 14px;
+    font-weight: 500;
+    text-decoration: none;
+    margin-bottom: 22px;
+  }
+  .new-chat-btn:hover { background: #f1f5f9; }
+  .section-lbl {
+    font-size: 12px;
+    font-weight: 600;
+    color: #6b7280;
+    margin-bottom: 10px;
+    padding-left: 4px;
+  }
+  .recent-item {
+    display: block;
+    padding: 9px 14px;
+    border-radius: 999px;
+    font-size: 13.5px;
+    color: #374151;
+    text-decoration: none;
+    margin-bottom: 6px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .recent-item.active {
+    background: #eef2ff;
+    color: #1e293b;
+    font-weight: 600;
+  }
+  .sidebar-bottom {
+    border-top: 1px solid #e5e7eb;
+    padding-top: 14px;
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+  }
+  .export-btn {
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    gap: 6px;
+    width: 100%;
+    padding: 9px 12px;
+    background: #ffffff;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+    color: #374151;
+    font-size: 13px;
+    font-weight: 500;
+    text-decoration: none;
+  }
+  .profile-box {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    padding: 8px 10px;
+    background: #ffffff;
+    border: 1px solid #e5e7eb;
+    border-radius: 12px;
+  }
+  .avatar {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: #2563eb;
+    color: #fff;
+    font-size: 12px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .profile-info { overflow: hidden; }
+  .profile-name { font-size: 13px; font-weight: 700; color: #111827; }
+  .profile-email { font-size: 11px; color: #6b7280; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Main Area */
+  .main {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    padding: 16px 20px 24px;
+    width: 100%;
+  }
+  .mobile-bar {
+    display: none;
+    width: 100%;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
+  }
+  .menu-btn {
+    background: #f8fafc;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 16px;
+    cursor: pointer;
+    color: #111827;
+  }
+  .container {
+    width: 100%;
+    max-width: 780px;
+    display: flex;
+    flex-direction: column;
+    flex: 1;
+  }
+
+  /* Navy Hero Banner */
+  .hero-banner {
+    background: linear-gradient(135deg, #0b132b 0%, #111d3a 100%);
+    border-radius: 18px;
+    padding: 26px 28px;
+    color: #ffffff;
+    box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
+    margin-bottom: 22px;
+  }
+  .hero-title {
+    font-size: 26px;
+    font-weight: 700;
+    color: #38bdf8;
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-bottom: 8px;
+  }
+  .hero-sub {
+    font-size: 13.5px;
+    color: #cbd5e1;
+    line-height: 1.5;
+  }
+  .divider {
+    height: 1px;
+    background: #f1f5f9;
+    margin-bottom: 20px;
+  }
+
+  /* Chat Messages */
+  .chat-feed {
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 16px;
+    margin-bottom: 20px;
+    overflow-y: auto;
+  }
+  .msg-row {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+  }
+  .msg-row.user { justify-content: flex-end; }
+  .bot-icon {
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    background: #fce7f3;
+    color: #db2777;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 15px;
+    flex-shrink: 0;
+    margin-top: 2px;
+  }
+  .bubble {
+    font-size: 14.5px;
+    line-height: 1.6;
+    color: #1f2937;
+    white-space: pre-wrap;
+    max-width: 88%;
+  }
+  .msg-row.user .bubble {
+    background: #f1f5f9;
+    padding: 10px 16px;
+    border-radius: 16px;
+    color: #111827;
+  }
+  .gen-img-box {
+    margin-top: 10px;
+    background: #f8fafc;
+    border: 1px solid #e5e7eb;
+    border-radius: 14px;
+    padding: 10px;
+    max-width: 480px;
+  }
+  .gen-img-box img {
+    width: 100%;
+    border-radius: 10px;
+    display: block;
+  }
+
+  /* Pill Input Bar */
+  .input-bar {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: auto;
+    padding-top: 8px;
+  }
+  .circle-btn {
+    width: 38px;
+    height: 38px;
+    border-radius: 50%;
+    border: 1px solid #e5e7eb;
+    background: #ffffff;
+    color: #4b5563;
+    font-size: 18px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .pill-input {
+    flex: 1;
+    padding: 11px 18px;
+    border-radius: 999px;
+    border: 1px solid #e5e7eb;
+    background: #f8fafc;
+    font-size: 14.5px;
+    color: #111827;
+    outline: none;
+  }
+  .pill-input:focus {
+    background: #ffffff;
+    border-color: #93c5fd;
+  }
+  .send-circle {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    border: none;
+    background: #2563eb;
+    color: #ffffff;
+    font-size: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+    box-shadow: 0 4px 10px rgba(37, 99, 235, 0.25);
+  }
+  .overlay {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(0, 0, 0, 0.35);
+    z-index: 90;
+  }
+
+  /* Mobile Responsive */
+  @media (max-width: 768px) {
+    .sidebar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      bottom: 0;
+      transform: translateX(-100%);
+    }
+    .sidebar.open { transform: translateX(0); }
+    .overlay.open { display: block; }
+    .close-sidebar { display: block; }
+    .mobile-bar { display: flex; }
+    .main { padding: 12px 14px 18px; }
+    .hero-banner { padding: 20px 18px; border-radius: 16px; }
+    .hero-title { font-size: 21px; }
+    .hero-sub { font-size: 12.5px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="overlay" class="overlay" onclick="toggleSidebar()"></div>
+
+<aside id="sidebar" class="sidebar">
+  <div>
+    <div class="brand-row">
+      <div class="brand-title">✦ QueryMind AI</div>
+      <button type="button" class="close-sidebar" onclick="toggleSidebar()">✕</button>
+    </div>
+    <a href="/new" class="new-chat-btn">📝 New chat</a>
+
+    <div class="section-lbl">Recent</div>
+    <a href="/" class="recent-item active">New Chat</a>
+    {% for item in recent_titles %}
+    <div class="recent-item">{{ item }}</div>
+    {% endfor %}
+  </div>
+
+  <div class="sidebar-bottom">
+    <a href="/export" class="export-btn">📥 Export Chat (.md)</a>
+    <div class="profile-box">
+      <div class="avatar">SK</div>
+      <div class="profile-info">
+        <div class="profile-name">siva krishna</div>
+        <div class="profile-email">sivakrishna1500@gmail.com</div>
+      </div>
+    </div>
+  </div>
+</aside>
+
+<main class="main">
+  <div class="mobile-bar">
+    <button type="button" class="menu-btn" onclick="toggleSidebar()">☰</button>
+    <span style="font-weight:700;font-size:15px;color:#111827;">✦ QueryMind AI</span>
+    <a href="/new" style="text-decoration:none;font-size:13px;color:#2563eb;font-weight:600;">+ New</a>
+  </div>
+
+  <div class="container">
+    <div class="hero-banner">
+      <div class="hero-title">🧠 QueryMind AI</div>
+      <div class="hero-sub">Groq LLM Chat • HD Image Generation • Text &amp; Visual Assistant</div>
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="chat-feed">
+      {% if not messages %}
+      <div class="msg-row">
+        <div class="bot-icon">🧠</div>
+        <div class="bubble">Hi! This is <strong>QueryMind AI</strong>. Ask me anything or describe an image to generate.</div>
+      </div>
+      {% endif %}
+
+      {% for m in messages %}
+        {% if m.role == 'user' %}
+        <div class="msg-row user">
+          <div class="bubble">{{ m.text }}</div>
+        </div>
+        {% else %}
+        <div class="msg-row">
+          <div class="bot-icon">🧠</div>
+          <div class="bubble">{{ m.text }}{% if m.img_url %}<div class="gen-img-box"><img src="{{ m.img_url }}" alt="Generated Visual"></div>{% endif %}</div>
+        </div>
+        {% endif %}
+      {% endfor %}
+    </div>
+
+    <form class="input-bar" method="POST" action="/">
+      <button type="button" class="circle-btn" onclick="insertImageHint()" title="Image Prompt">+</button>
+      <input id="promptInput" class="pill-input" type="text" name="prompt" placeholder="Ask QueryMind AI..." required autofocus>
+      <button type="submit" class="send-circle" title="Send">➤</button>
+    </form>
+  </div>
+</main>
+
+<script>
+  function toggleSidebar() {
+    document.getElementById('sidebar').classList.toggle('open');
+    document.getElementById('overlay').classList.toggle('open');
+  }
+  function insertImageHint() {
+    const inp = document.getElementById('promptInput');
+    inp.value = 'Good night image with glowing moon and stars';
+    inp.focus();
+  }
+</script>
+</body>
+</html>"""
+
+
+def get_available_models(headers: dict) -> list:
+    try:
+        r = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=15)
+        if r.status_code == 200:
+            items = r.json().get("data", [])
+            ids = [m.get("id") for m in items if m.get("id")]
+            chat_models = [
+                mid for mid in ids
+                if not any(skip in mid.lower() for skip in ["whisper", "guard", "tts", "playai", "embed"])
+            ]
+            return chat_models or ids
+    except Exception:
+        pass
+    return []
+
+
+def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
+    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
+        return "GROQ_API_KEY set cheyyaledu.", ""
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    candidates = [
+        "llama-3.3-70b-versatile",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+        "llama-3.1-8b-instant",
+    ]
+    available = get_available_models(headers)
+    for m in available:
+        if m not in candidates:
+            candidates.insert(0, m)
+
+    last_err = ""
+    for model_name in candidates[:6]:
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": model_name,
+                    "messages": [
+                        {"role": "system", "content": system_msg},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "temperature": 0.7,
+                },
+                timeout=30,
+            )
+            if r.status_code == 200:
+                data = r.json()
+                reply = data["choices"][0]["message"]["content"].strip()
+                return reply, model_name
+            last_err = f"({model_name} -> {r.status_code}): {r.text[:200]}"
+            if r.status_code not in (400, 404):
+                return f"Groq API Error {last_err}", ""
+        except Exception as e:
+            last_err = f"({model_name}): {e}"
+
+    return f"Groq Request Failed {last_err}", ""
+
+
+@app.route("/", methods=["GET", "POST"])
+def home():
+    messages = session.get("messages", [])
+    recent_titles = session.get("recent_titles", [])
+
+    if request.method == "POST":
+        q = (request.form.get("prompt") or "").strip()
+        if q:
+            messages.append({"role": "user", "text": q})
+            if len(messages) == 1:
+                recent_titles = ([q[:28]] + recent_titles)[:5]
+
+            is_img = any(
+                w in q.lower()
+                for w in ["image", "images", "photo", "picture", "wallpaper", "draw", "pic", "greeting", "scenery", "art"]
+            )
+            if is_img:
+                sys_prompt = (
+                    "Convert the user's request into a single, vivid, concise English image generation prompt "
+                    "(20-30 words). Focus on clean composition, rich lighting, and clear details. "
+                    "Do not add text overlays unless explicitly asked. Output ONLY the prompt text."
+                )
+                enhanced_prompt, model_used = call_groq(sys_prompt, q)
+                if not model_used:
+                    enhanced_prompt = q
+                clean_prompt = f"{enhanced_prompt}, centered subject, high detail, crisp focus"
+                enc = urllib.parse.quote(clean_prompt)
+                seed = random.randint(1, 999999)
+                key_param = (
+                    f"&key={urllib.parse.quote(POLLINATIONS_API_KEY)}"
+                    if POLLINATIONS_API_KEY
+                    else ""
+                )
+                img_url = (
+                    f"https://image.pollinations.ai/prompt/{enc}"
+                    f"?width=1024&height=768&seed={seed}&model=flux&nologo=true{key_param}"
+                )
+                messages.append({
+                    "role": "assistant",
+                    "text": f"Visual Prompt: {enhanced_prompt}",
+                    "img_url": img_url,
+                })
+            else:
+                sys_prompt = "You are QueryMind AI, a helpful and concise assistant."
+                ans, model_used = call_groq(sys_prompt, q)
+                tag = f"\n\n[Model: {model_used}]" if model_used else ""
+                messages.append({
+                    "role": "assistant",
+                    "text": f"{ans}{tag}",
+                })
+
+            session["messages"] = messages[-20:]
+            session["recent_titles"] = recent_titles
+
+    return render_template_string(TPL, messages=messages, recent_titles=recent_titles)
+
+
+@app.route("/new")
+def new_chat():
+    session["messages"] = []
+    return redirect(url_for("home"))
+
+
+@app.route("/export")
+def export_chat():
+    messages = session.get("messages", [])
+    lines = ["# QueryMind AI Chat Export\n"]
+    for m in messages:
+        who = "You" if m["role"] == "user" else "QueryMind AI"
+        lines.append(f"**{who}:** {m['text']}\n")
+    return Response(
+        "\n".join(lines),
+        mimetype="text/markdown",
+        headers={"Content-Disposition": "attachment;filename=querymind_chat.md"},
+    )
+
+
+if __name__ == "__main__":
+    app.run(host="127.0.0.1", port=5050)
