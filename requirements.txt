@@ -17,3 +17,4 @@ onnxruntime
 pillow
 imageio-ffmpeg
 psycopg2-binary
+psycopg[binary]==3.3.9
