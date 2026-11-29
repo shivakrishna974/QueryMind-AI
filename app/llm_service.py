@@ -29,26 +29,8 @@ _CACHE_TTL_SECONDS = 900.0
 
 BLOCKED_IMG_WORDS = [
     "waheguru", "onkar", "punjabi", "gurpurab", "sikh", "golden-temple",
-    "shiva", "hanuman", "ganesh", "ram", "krishna", "allah", "jesus",
-    "coin", "badge", "pineapple", "can", "guardian", "season", "poster", "angel"
+    "guardian", "season", "poster"
 ]
-
-CURATED_TOPIC_IMAGES = {
-    "good morning": [
-        "https://images.unsplash.com/photo-1470252649378-9c29740c9fa8?auto=format&fit=crop&w=800&q=80",
-        "https://images.unsplash.com/photo-1500530855697-b586d89ba3ee?auto=format&fit=crop&w=800&q=80",
-        "https://images.unsplash.com/photo-1495474472287-4d71bcdd2085?auto=format&fit=crop&w=800&q=80",
-        "https://images.unsplash.com/photo-1506744038136-46273834b3fb?auto=format&fit=crop&w=800&q=80",
-        "https://images.unsplash.com/photo-1464822759023-fed622ff2c3b?auto=format&fit=crop&w=800&q=80",
-    ],
-    "good evening": [
-        "https://images.unsplash.com/photo-1507525428034-b723cf961d3e?auto=format&fit=crop&w=800&q=80",
-        "https://images.unsplash.com/photo-1495616811223-4d98c6e9c869?auto=format&fit=crop&w=800&q=80",
-        "https://images.unsplash.com/photo-1472214103451-9374bd1c798e?auto=format&fit=crop&w=800&q=80",
-        "https://images.unsplash.com/photo-1500382017468-9049fed747ef?auto=format&fit=crop&w=800&q=80",
-        "https://images.unsplash.com/photo-1518837695005-2083093ee35b?auto=format&fit=crop&w=800&q=80",
-    ],
-}
 
 
 def is_safe_select_sql(sql_query: str) -> tuple[bool, str]:
@@ -200,6 +182,36 @@ def call_groq_safe(
     raise last_error
 
 
+def fetch_wikipedia_images(topics: list[str], limit: int = 3) -> list[str]:
+    """Fetch official images directly from Wikipedia REST/Action APIs"""
+    found = []
+    for topic in topics:
+        if not topic or not topic.strip():
+            continue
+        try:
+            search_q = urllib.parse.quote(topic.strip())
+            search_url = f"https://en.wikipedia.org/w/api.php?action=opensearch&search={search_q}&limit=4&namespace=0&format=json"
+            req = urllib.request.Request(search_url, headers={"User-Agent": "QueryMindAI/1.0"})
+            with urllib.request.urlopen(req, timeout=2.2) as resp:
+                search_data = json.loads(resp.read().decode())
+                titles = search_data[1] if len(search_data) > 1 and search_data[1] else [topic.strip()]
+
+            for title in titles:
+                encoded = urllib.parse.quote(title.replace(" ", "_"))
+                url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}"
+                req2 = urllib.request.Request(url, headers={"User-Agent": "QueryMindAI/1.0"})
+                with urllib.request.urlopen(req2, timeout=2.2) as resp2:
+                    data = json.loads(resp2.read().decode())
+                    img = data.get("originalimage", {}).get("source") or data.get("thumbnail", {}).get("source")
+                    if img and _is_valid_image_url(img, title, BLOCKED_IMG_WORDS) and img not in found:
+                        found.append(img)
+                if len(found) >= limit:
+                    return found[:limit]
+        except Exception:
+            continue
+    return found[:limit]
+
+
 def fetch_wikipedia_summary(topic: str) -> tuple[str, list]:
     """Fetch both text summary and official image from Wikipedia API"""
     if not topic:
@@ -208,18 +220,19 @@ def fetch_wikipedia_summary(topic: str) -> tuple[str, list]:
         search_q = urllib.parse.quote(topic.strip())
         search_url = f"https://en.wikipedia.org/w/api.php?action=opensearch&search={search_q}&limit=1&namespace=0&format=json"
         req = urllib.request.Request(search_url, headers={"User-Agent": "QueryMindAI/1.0"})
-        with urllib.request.urlopen(req, timeout=1.8) as resp:
+        with urllib.request.urlopen(req, timeout=2.0) as resp:
             search_data = json.loads(resp.read().decode())
             best_title = search_data[1][0] if search_data[1] else topic.strip()
 
         encoded = urllib.parse.quote(best_title.replace(" ", "_"))
         url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}"
         req2 = urllib.request.Request(url, headers={"User-Agent": "QueryMindAI/1.0"})
-        with urllib.request.urlopen(req2, timeout=1.8) as resp2:
+        with urllib.request.urlopen(req2, timeout=2.0) as resp2:
             data = json.loads(resp2.read().decode())
             extract = data.get("extract", "")
             img = data.get("originalimage", {}).get("source") or data.get("thumbnail", {}).get("source")
-            return extract, ([img] if img else [])
+            imgs = [img] if (img and _is_valid_image_url(img, best_title, BLOCKED_IMG_WORDS)) else []
+            return extract, imgs
     except Exception:
         return "", []
 
@@ -241,44 +254,36 @@ def _is_valid_image_url(url: str, title: str = "", blocked_words: list[str] | No
     return True
 
 
+def _extract_core_subject(query: str) -> str:
+    q_low = (query or "").strip().lower()
+    cleaned = re.sub(
+        r"\b(images?|photos?|wallpapers?|pictures?|pics?|with|name|on|photo|please|show|me|find|get)\b",
+        " ",
+        q_low,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or (query or "").strip()
+
+
 def _build_image_queries(query: str) -> list[str]:
-    q_low = (query or "").strip().lower()
-    if "good morning" in q_low:
-        return [
-            "morning sunrise nature landscape",
-            "sunrise over mountains sky",
-            "morning coffee sunlight nature",
-        ]
-    if "good evening" in q_low:
-        return [
-            "sunset sky nature landscape",
-            "evening sunset clouds horizon",
-            "golden hour sunset nature",
-        ]
-    return [query]
+    base_q = (query or "").strip()
+    core = _extract_core_subject(base_q)
+    queries = [base_q]
+    if core and core.lower() != base_q.lower():
+        queries.append(f"{core} photo")
+        queries.append(f"{core} wikipedia")
+    return list(dict.fromkeys([q for q in queries if q]))
 
 
-def _get_curated_images(query: str, exclude: set[str] | None = None) -> list[str]:
-    q_low = (query or "").strip().lower()
-    excluded = exclude or set()
-    for key, urls in CURATED_TOPIC_IMAGES.items():
-        if key in q_low:
-            fresh = [u for u in urls if u not in excluded]
-            return (fresh or urls)[:3]
-    return []
-
-
-def _detect_greeting_banner(query: str) -> str:
-    q_low = (query or "").strip().lower()
-    if "good morning" in q_low:
-        return "Good Morning"
-    if "good evening" in q_low:
-        return "Good Evening"
-    return ""
+def _get_wiki_topics_for_query(query: str) -> list[str]:
+    base_q = (query or "").strip()
+    core = _extract_core_subject(base_q)
+    topics = [core, base_q]
+    return list(dict.fromkeys([t for t in topics if t]))
 
 
 def _overlay_greeting_on_image(url: str, banner_text: str) -> str:
-    """Download an image and render a clean greeting banner automatically using Pillow"""
+    """Download an image and render a clean banner automatically using Pillow when requested"""
     if not banner_text or not url or url.startswith("data:"):
         return url
     try:
@@ -337,14 +342,18 @@ def _overlay_greeting_on_image(url: str, banner_text: str) -> str:
 
 
 def _apply_auto_image_banners(query: str, urls: list[str]) -> list[str]:
-    banner = _detect_greeting_banner(query)
-    if not banner or not urls:
-        return urls
-    return [_overlay_greeting_on_image(u, banner) for u in urls]
+    q_low = (query or "").strip().lower()
+    if "with " in q_low and " on photo" in q_low:
+        m = re.search(r"\bwith\s+(.+?)\s+on\s+photo", q_low)
+        if m:
+            label = m.group(1).strip().title()
+            if label and urls:
+                return [_overlay_greeting_on_image(u, label) for u in urls]
+    return urls
 
 
 def search_internet(query: str, wiki_topic: str = "") -> dict:
-    """Fetch live web snippets, sports scores/news, and images quickly"""
+    """Fetch live web snippets, sports scores/news, and images directly from web & Wikipedia"""
     web_results = []
     image_urls = []
     q_low = (query or "").lower()
@@ -373,22 +382,27 @@ def search_internet(query: str, wiki_topic: str = "") -> dict:
                         pass
 
             if is_pure_image_req or "image" in q_low or "photo" in q_low:
-                curated = _get_curated_images(query)
-                if curated:
-                    image_urls = curated
-                else:
-                    for sq in _build_image_queries(query):
-                        for img in ddgs.images(sq, region="in-en", safesearch="on", max_results=12):
-                            url = (img.get("image") or "").strip()
-                            title = img.get("title") or ""
-                            if _is_valid_image_url(url, title, BLOCKED_IMG_WORDS) and url not in image_urls:
-                                image_urls.append(url)
-                            if len(image_urls) >= 3:
-                                break
+                for sq in _build_image_queries(query):
+                    for img in ddgs.images(sq, region="in-en", safesearch="on", max_results=12):
+                        url = (img.get("image") or "").strip()
+                        title = img.get("title") or ""
+                        if _is_valid_image_url(url, title, BLOCKED_IMG_WORDS) and url not in image_urls:
+                            image_urls.append(url)
                         if len(image_urls) >= 3:
                             break
+                    if len(image_urls) >= 3:
+                        break
     except Exception as e:
         print(f"DDGS warning: {e}")
+
+    if (is_pure_image_req or "image" in q_low or "photo" in q_low) and len(image_urls) < 3:
+        wiki_topics = ([wiki_topic] if wiki_topic else []) + _get_wiki_topics_for_query(query)
+        wiki_imgs = fetch_wikipedia_images(wiki_topics, limit=3)
+        for w_img in wiki_imgs:
+            if w_img not in image_urls:
+                image_urls.append(w_img)
+            if len(image_urls) >= 3:
+                break
 
     if not is_pure_image_req and not is_sports_req and not web_results:
         wiki_text, wiki_imgs = fetch_wikipedia_summary(wiki_topic or query)
@@ -402,15 +416,11 @@ def search_internet(query: str, wiki_topic: str = "") -> dict:
 
 
 def regenerate_web_images(query: str, exclude_urls: list) -> list:
-    """Fetch alternative fresh images excluding previously shown URLs"""
-    clean_query = (query or "").strip() or "beautiful nature landscape sunrise"
+    """Fetch alternative fresh images from DDGS & Wikipedia excluding previously shown URLs"""
+    clean_query = (query or "").strip() or "nature landscape"
     excluded = set(exclude_urls or [])
-
-    curated = _get_curated_images(clean_query, excluded)
-    if curated:
-        return _apply_auto_image_banners(clean_query, curated)
-
     new_images = []
+
     try:
         with DDGS() as ddgs:
             for sq in _build_image_queries(clean_query):
@@ -429,6 +439,15 @@ def regenerate_web_images(query: str, exclude_urls: list) -> list:
                     break
     except Exception as e:
         print(f"Image regenerate warning: {e}")
+
+    if len(new_images) < 3:
+        wiki_imgs = fetch_wikipedia_images(_get_wiki_topics_for_query(clean_query), limit=6)
+        for w_img in wiki_imgs:
+            if w_img not in excluded and w_img not in new_images:
+                new_images.append(w_img)
+            if len(new_images) >= 3:
+                break
+
     result_urls = new_images if new_images else list(excluded)[:3]
     return _apply_auto_image_banners(clean_query, result_urls)
 
@@ -955,10 +974,10 @@ def generate_web_answer(question: str, snippets: str) -> str:
         prompt = f"""
         You are QueryMind AI. The user asked for images/photos for: "{question}".
         Do NOT suggest websites, apps, or platforms like Pinterest, Unsplash, Pexels, Tenor, GIPHY, or Instagram, and do NOT write tables or search tips.
-        Reply in ONE short, direct sentence stating that the requested images are shown below for preview and download.
+        Reply in ONE complete, direct sentence stating that the requested images are shown below for preview and download.
         Reply in English by default (or Telugu script if the user wrote in Telugu script).
         """
-        return call_groq_safe(prompt, json_mode=False, temperature=0.15, max_tokens=80)
+        return call_groq_safe(prompt, json_mode=False, temperature=0.15, max_tokens=160)
 
     if is_sports_query:
         prompt = f"""
