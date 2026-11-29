@@ -108,7 +108,8 @@ def fetch_image_bytes(url: str) -> bytes | None:
     try:
         req = urllib.request.Request(url, headers={"User-Agent": "QueryMindAI/1.0"})
         with urllib.request.urlopen(req, timeout=5) as resp:
-            return resp.read()
+            data = resp.read()
+            return data if data else None
     except Exception:
         return None
 
@@ -155,6 +156,21 @@ def is_image_edit_intent(text: str) -> bool:
     if 1 <= len(words) <= 2 and "?" not in q:
         return True
     return False
+
+
+def _clean_image_query(q: str) -> str:
+    text = (q or "").strip()
+    prefixes = [
+        "[Search the web with images]",
+        "[Search the web]",
+        "[Disease Prediction]",
+        "[Query our PostgreSQL database]",
+        "[Answer as a coding assistant]",
+    ]
+    for p in prefixes:
+        if text.startswith(p):
+            text = text[len(p):].strip()
+    return text or "good morning sunrise nature"
 
 
 st.set_page_config(
@@ -656,9 +672,9 @@ def render_product_cards(data, msg_idx: int):
                     with st.container(border=True):
                         img_url = item.get("image_url")
                         if img_url:
-                            st.image(img_url, width=180)
                             img_bytes = fetch_image_bytes(img_url)
                             if img_bytes:
+                                st.image(img_bytes, width=180)
                                 st.download_button(
                                     "⬇️ Download",
                                     data=img_bytes,
@@ -677,31 +693,37 @@ def render_product_cards(data, msg_idx: int):
 
 
 def render_web_images(images: list, msg_idx: int, user_query: str):
+    clean_q = _clean_image_query(user_query)
     if images and isinstance(images, list):
-        cols = st.columns(3)
+        valid_items = []
         for idx, url in enumerate(images[:3]):
-            with cols[idx % 3]:
-                try:
-                    st.image(url, width=200)
-                    img_bytes = fetch_image_bytes(url)
-                    if img_bytes:
+            img_bytes = fetch_image_bytes(url)
+            if img_bytes:
+                valid_items.append((idx, url, img_bytes))
+
+        if valid_items:
+            cols = st.columns(3)
+            for col_i, (orig_idx, url, img_bytes) in enumerate(valid_items):
+                with cols[col_i % 3]:
+                    try:
+                        st.image(img_bytes, width=200)
                         st.download_button(
                             "⬇️ Download",
                             data=img_bytes,
-                            file_name=f"querymind_img_{idx + 1}.jpg",
+                            file_name=f"querymind_img_{orig_idx + 1}.jpg",
                             mime="image/jpeg",
-                            key=f"dl_web_{msg_idx}_{idx}",
+                            key=f"dl_web_{msg_idx}_{orig_idx}",
                             use_container_width=True,
                         )
-                except (ValueError, RuntimeError):
-                    pass
+                    except Exception:
+                        pass
 
         if st.button("🔄 Regenerate Images", key=f"regen_{msg_idx}"):
             with st.spinner("Fetching new images..."):
                 try:
                     r = requests.post(
                         f"{BACKEND_URL}/regenerate-images",
-                        json={"query": user_query, "exclude_urls": images},
+                        json={"query": clean_q, "exclude_urls": images},
                         timeout=20,
                     )
                     if r.status_code == 200:
