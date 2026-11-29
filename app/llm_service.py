@@ -19,6 +19,12 @@ _MODEL_CACHE = {"value": None, "expires_at": 0.0}
 _VISION_MODEL_CACHE = {"value": None, "expires_at": 0.0}
 _CACHE_TTL_SECONDS = 900.0
 
+BLOCKED_IMG_WORDS = [
+    "waheguru", "onkar", "punjabi", "gurpurab", "sikh", "golden-temple",
+    "shiva", "hanuman", "ganesh", "ram", "krishna", "allah", "jesus",
+    "coin", "badge", "pineapple", "can"
+]
+
 
 def is_safe_select_sql(sql_query: str) -> tuple[bool, str]:
     """Allow only safe read-only SELECT queries on PostgreSQL"""
@@ -193,6 +199,40 @@ def fetch_wikipedia_summary(topic: str) -> tuple[str, list]:
         return "", []
 
 
+def _is_valid_image_url(url: str, title: str = "", blocked_words: list[str] | None = None) -> bool:
+    if not url or not url.startswith(("http://", "https://")):
+        return False
+    u_low = url.lower()
+    t_low = (title or "").lower()
+
+    if blocked_words and any(bw in u_low or bw in t_low for bw in blocked_words):
+        return False
+
+    bad_exts = (".svg", ".gif", ".php", ".asp", ".aspx", ".html", ".htm")
+    path_only = u_low.split("?", 1)[0]
+    if path_only.endswith(bad_exts):
+        return False
+
+    return True
+
+
+def _build_image_queries(query: str) -> list[str]:
+    q_low = (query or "").strip().lower()
+    if "good morning" in q_low:
+        return [
+            "good morning sunrise flowers nature",
+            "good morning morning dew scenery",
+            "good morning coffee sunrise landscape",
+        ]
+    if "good evening" in q_low:
+        return [
+            "good evening sunset sky nature",
+            "sunset scenery evening clouds",
+            query,
+        ]
+    return [query]
+
+
 def search_internet(query: str, wiki_topic: str = "") -> dict:
     """Fetch live web snippets, sports scores/news, and images quickly"""
     web_results = []
@@ -206,11 +246,6 @@ def search_internet(query: str, wiki_topic: str = "") -> dict:
         k in q_low
         for k in ["cricket", "score", "scores", "match", "ipl", "t20", "odi", "test", "world cup", "vs", "football"]
     )
-
-    blocked_img_words = [
-        "waheguru", "onkar", "punjabi", "gurpurab", "sikh", "golden-temple",
-        "shiva", "hanuman", "ganesh", "ram", "krishna", "allah", "jesus"
-    ]
 
     try:
         with DDGS() as ddgs:
@@ -228,33 +263,12 @@ def search_internet(query: str, wiki_topic: str = "") -> dict:
                         pass
 
             if is_pure_image_req or "image" in q_low or "photo" in q_low:
-                if "good morning" in q_low:
-                    search_queries = [
-                        "good morning sunrise flowers nature",
-                        "good morning morning dew scenery",
-                        "good morning coffee nature",
-                    ]
-                elif "good evening" in q_low:
-                    search_queries = [
-                        "good evening sunset nature",
-                        "good evening sky scenery",
-                        query,
-                    ]
-                else:
-                    search_queries = [query]
-
+                search_queries = _build_image_queries(query)
                 for sq in search_queries:
-                    for img in ddgs.images(sq, region="in-en", safesearch="moderate", max_results=10):
+                    for img in ddgs.images(sq, region="in-en", safesearch="on", max_results=12):
                         url = (img.get("image") or "").strip()
-                        title_low = (img.get("title") or "").lower()
-                        url_low = url.lower()
-                        if any(bw in url_low or bw in title_low for bw in blocked_img_words):
-                            continue
-                        if (
-                            url.startswith(("http://", "https://"))
-                            and not url_low.endswith(".svg")
-                            and url not in image_urls
-                        ):
+                        title = img.get("title") or ""
+                        if _is_valid_image_url(url, title, BLOCKED_IMG_WORDS) and url not in image_urls:
                             image_urls.append(url)
                         if len(image_urls) >= 3:
                             break
@@ -276,17 +290,26 @@ def search_internet(query: str, wiki_topic: str = "") -> dict:
 def regenerate_web_images(query: str, exclude_urls: list) -> list:
     """Fetch alternative fresh images excluding previously shown URLs"""
     new_images = []
+    excluded = set(exclude_urls or [])
     try:
         with DDGS() as ddgs:
-            for img in ddgs.images(query, region="in-en", max_results=8):
-                url = img.get("image")
-                if url and url.startswith(("http://", "https://")) and url not in exclude_urls and url not in new_images:
-                    new_images.append(url)
+            for sq in _build_image_queries(query):
+                for img in ddgs.images(sq, region="in-en", safesearch="on", max_results=12):
+                    url = (img.get("image") or "").strip()
+                    title = img.get("title") or ""
+                    if (
+                        _is_valid_image_url(url, title, BLOCKED_IMG_WORDS)
+                        and url not in excluded
+                        and url not in new_images
+                    ):
+                        new_images.append(url)
+                    if len(new_images) >= 3:
+                        break
                 if len(new_images) >= 3:
                     break
     except Exception as e:
         print(f"Image regenerate warning: {e}")
-    return new_images if new_images else exclude_urls
+    return new_images if new_images else list(excluded)[:3]
 
 
 def transcribe_audio_file(audio_bytes: bytes, filename: str = "voice.wav") -> str:
@@ -400,9 +423,9 @@ def _auto_extract_photo_design(user_text: str) -> dict:
     prompt = f"""
     Analyze this photo editing request written in ANY language (English, Telugu, Romanized Telugu, Hindi, or any other language).
     Automatically extract:
-    1. "person_name": ONLY the actual person's name mentioned in the text (e.g., "Vivek Roshan"). Do NOT include action verbs, postpositions/particles, honorifics, or words like "banner", "background", "image", "photo", "happy", "birthday", "colourful", "colorful", etc. If no person name is mentioned, return "".
-    2. "is_celebration": true if the request is about a birthday, celebration, party, festival, wish, or includes a person's name; otherwise false.
-    3. "banner_top_text": "Happy Birthday" if birthday/celebration is intended, otherwise "".
+1. "person_name": ONLY the actual person's name mentioned in the text (e.g., "Vivek Roshan"). Do NOT include action verbs, postpositions/particles, honorifics, or words like "banner", "background", "image", "photo", "happy", "birthday", "colourful", "colorful", etc. If no person name is mentioned, return "".
+2. "is_celebration": true if the request is about a birthday, celebration, party, festival, wish, or includes a person's name; otherwise false.
+3. "banner_top_text": "Happy Birthday" if birthday/celebration is intended, otherwise "".
 
     Return ONLY valid JSON:
     {{"person_name": "", "is_celebration": false, "banner_top_text": ""}}
@@ -664,11 +687,11 @@ def predict_disease_from_symptoms(symptoms_text: str, chat_history: list | None 
     Default to English unless the user clearly writes in Telugu script or another requested language.
 
     Include these clear sections:
-    1. **Possible Conditions (Preliminary Likelihood)**: List 2-3 likely conditions based on the symptoms with approximate likelihood and brief reasoning.
-    2. **General Precautions & Self-Care**: Safe, practical everyday care steps (hydration, rest, monitoring temperature).
-    3. **Recommended Specialist & Tests**: Which doctor specialty and basic checkups may be helpful.
-    4. **When to Seek Immediate Care**: Urgent warning signs.
-    5. **Disclaimer**: Clearly note that this is an AI preliminary estimate for awareness only, not a medical diagnosis, and consulting a qualified doctor is essential.
+1. **Possible Conditions (Preliminary Likelihood)**: List 2-3 likely conditions based on the symptoms with approximate likelihood and brief reasoning.
+2. **General Precautions & Self-Care**: Safe, practical everyday care steps (hydration, rest, monitoring temperature).
+3. **Recommended Specialist & Tests**: Which doctor specialty and basic checkups may be helpful.
+4. **When to Seek Immediate Care**: Urgent warning signs.
+5. **Disclaimer**: Clearly note that this is an AI preliminary estimate for awareness only, not a medical diagnosis, and consulting a qualified doctor is essential.
 
     Recent Context:
     {history_text}
@@ -715,18 +738,18 @@ def analyze_question(question: str, schema: str, chat_history: list) -> dict:
     Latest User Question: {question}
 
     Strict Routing & SQL Rules:
-    1. "mode": "disease" -> Use when the user asks for disease prediction, symptom checking, or describes physical symptoms/illness in any language.
-    2. "mode": "web" -> ALWAYS use when asking for cricket scores, live match scores, match results/schedules, images/photos/wallpapers, leaders/officeholders, celebrities, latest news, or live prices. Provide a clean, specific "search_query" (e.g. "today live cricket match scores scorecard") AND a clean English Wikipedia title in "wiki_topic".
-    3. "mode": "db" -> ONLY use when the user explicitly asks about our internal database tables (customers, products, orders, sales, revenue).
-      - CRITICAL JOIN RULE: 'orders' ONLY has (order_id, customer_id, product_id, quantity, order_date). Whenever filtering or selecting product_name, category, or price, you MUST JOIN products ON orders.product_id = products.product_id.
-      - Use ILIKE '%keyword%' for text matching and always include a valid FROM clause.
-    4. "mode": "chat" -> Use for general definitions, coding help, current date/time questions, or greetings in any language.
+1. "mode": "disease" -> Use when the user asks for disease prediction, symptom checking, or describes physical symptoms/illness in any language.
+2. "mode": "web" -> ALWAYS use when asking for cricket scores, live match scores, match results/schedules, images/photos/wallpapers, leaders/officeholders, celebrities, latest news, or live prices. Provide a clean, specific "search_query" (e.g. "today live cricket match scores scorecard") AND a clean English Wikipedia title in "wiki_topic".
+3. "mode": "db" -> ONLY use when the user explicitly asks about our internal database tables (customers, products, orders, sales, revenue).
+  - CRITICAL JOIN RULE: 'orders' ONLY has (order_id, customer_id, product_id, quantity, order_date). Whenever filtering or selecting product_name, category, or price, you MUST JOIN products ON orders.product_id = products.product_id.
+  - Use ILIKE '%keyword%' for text matching and always include a valid FROM clause.
+4. "mode": "chat" -> Use for general definitions, coding help, current date/time questions, or greetings in any language.
 
     Return ONLY valid JSON in one of these exact formats:
-    - {{"mode": "disease"}}
-    - {{"mode": "chat"}}
-    - {{"mode": "web", "search_query": "...", "wiki_topic": "Exact Entity Name"}}
-    - {{"mode": "db", "sql_query": "SELECT ... FROM ..."}}
+- {{"mode": "disease"}}
+- {{"mode": "chat"}}
+- {{"mode": "web", "search_query": "...", "wiki_topic": "Exact Entity Name"}}
+- {{"mode": "db", "sql_query": "SELECT ... FROM ..."}}
     """
     raw = call_groq_safe(prompt, json_mode=True, temperature=0.05, max_tokens=220)
     match = re.search(r"\{.*\}", raw, re.DOTALL)
@@ -769,18 +792,18 @@ def generate_chat_answer(question: str, chat_history: list) -> str:
     Current exact local date, day, and time is: {today_str}.
     If the user asks for the current time, date, or day, state this exact time/date directly and NEVER say you don't have access to a real-time clock.
     IMPORTANT MEDIA RULES:
-    - You DO have a built-in photo background remover & editor (using rembg + Pillow) and a video editor (trim, mute audio, extract audio).
-    - If the user asks to edit/change a photo background OR trim/cut/mute/extract audio from a video WITHOUT attaching a file in this message, NEVER pretend you edited a file or write fake download links/placeholders like "[Download trimmed...". Politely ask them to click the '+' button, attach their image or video file, and send their instruction again.
+- You DO have a built-in photo background remover & editor (using rembg + Pillow) and a video editor (trim, mute audio, extract audio).
+- If the user asks to edit/change a photo background OR trim/cut/mute/extract audio from a video WITHOUT attaching a file in this message, NEVER pretend you edited a file or write fake download links/placeholders like "[Download trimmed...". Politely ask them to click the '+' button, attach their image or video file, and send their instruction again.
 
     Formatting & Depth Rules:
-    - Whenever the user asks to build/create a project, app, backend/frontend system, or software structure: automatically include a clean **Folder Structure** (inside a ```text block) showing the key folders and files (like `main.py`, `models.py`, `routes/`, `frontend/`, `requirements.txt`, etc.), followed by clear code blocks and a brief explanation.
-    - If the user asks for code, programming help, scripts, SQL, HTML/CSS/JS, or technical implementation: provide a clean, complete, runnable code block with proper markdown fences (e.g. ```python) and a brief, clear explanation. Do NOT cut the response short to 2-4 sentences when code or a project is requested.
-    - For general chat or simple questions: answer clearly, accurately, and directly in 2-3 short sentences.
+- Whenever the user asks to build/create a project, app, backend/frontend system, or software structure: automatically include a clean **Folder Structure** (inside a ```text block) showing the key folders and files (like `main.py`, `models.py`, `routes/`, `frontend/`, `requirements.txt`, etc.), followed by clear code blocks and a brief explanation.
+- If the user asks for code, programming help, scripts, SQL, HTML/CSS/JS, or technical implementation: provide a clean, complete, runnable code block with proper markdown fences (e.g. ```python) and a brief, clear explanation. Do NOT cut the response short to 2-4 sentences when code or a project is requested.
+- For general chat or simple questions: answer clearly, accurately, and directly in 2-3 short sentences.
 
     Language Rules (CRITICAL):
-    - Default to **English** for greetings like "hai", "hi", "hello", "hey" and for standard English inputs. NEVER reply in Hindi for "hai" or English greetings.
-    - Only reply in Hindi if the user explicitly writes in Hindi or asks in Hindi.
-    - If the user writes in Telugu script, reply in Telugu script; if they write clearly in Romanized Telugu (like "ela unnav", "enti viseshalu"), reply naturally.
+- Default to **English** for greetings like "hai", "hi", "hello", "hey" and for standard English inputs. NEVER reply in Hindi for "hai" or English greetings.
+- Only reply in Hindi if the user explicitly writes in Hindi or asks in Hindi.
+- If the user writes in Telugu script, reply in Telugu script; if they write clearly in Romanized Telugu (like "ela unnav", "enti viseshalu"), reply naturally.
 
     Recent Chat History:
     {history_text}
@@ -821,10 +844,10 @@ def generate_web_answer(question: str, snippets: str) -> str:
         You are QueryMind AI. Current exact local date and time is: {today_str}.
         The user is asking for cricket/sports match scores: "{question}".
         CRITICAL RULES:
-        - NEVER list or recommend external websites or apps (do NOT mention ESPN Cricinfo, Cricbuzz, ICC website, BCCI, BBC Sport, LiveScore, or Twitter/X, and do NOT explain how to read a scorecard).
-        - Directly extract and display the actual match names, team scores, overs, status, or recent match results found in the Search Results below using clean bullet points or a concise match summary.
-        - If exact live numbers are not present in the snippets, summarize whatever recent/ongoing match details are available in the snippets directly without recommending external websites.
-        - Reply in English by default (or Telugu script if the user wrote in Telugu script).
+- NEVER list or recommend external websites or apps (do NOT mention ESPN Cricinfo, Cricbuzz, ICC website, BCCI, BBC Sport, LiveScore, or Twitter/X, and do NOT explain how to read a scorecard).
+- Directly extract and display the actual match names, team scores, overs, status, or recent match results found in the Search Results below using clean bullet points or a concise match summary.
+- If exact live numbers are not present in the snippets, summarize whatever recent/ongoing match details are available in the snippets directly without recommending external websites.
+- Reply in English by default (or Telugu script if the user wrote in Telugu script).
 
         Search Results:
         {snippets if snippets.strip() else "No live score snippets returned at this moment."}
