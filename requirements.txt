@@ -16,3 +16,4 @@ rembg
 onnxruntime
 pillow
 imageio-ffmpeg
+psycopg2-binary
