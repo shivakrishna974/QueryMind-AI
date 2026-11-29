@@ -986,4 +986,3 @@ def generate_web_answer(question: str, snippets: str) -> str:
     {snippets if snippets.strip() else "No live snippets returned; provide the best factual overview directly."}
     """
     return call_groq_safe(prompt, json_mode=False, temperature=0.2, max_tokens=450)
-    return call_groq_safe(prompt, json_mode=False, temperature=0.2, max_tokens=450)
