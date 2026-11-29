@@ -8,12 +8,20 @@ import random
 import urllib.request
 import urllib.parse
 from datetime import datetime
+from zoneinfo import ZoneInfo
 from groq import Groq
 from dotenv import load_dotenv
 from ddgs import DDGS
 
 load_dotenv()
 client = Groq(api_key=os.getenv("GROQ_API_KEY"))
+
+IST = ZoneInfo("Asia/Kolkata")
+
+
+def get_ist_now() -> datetime:
+    return datetime.now(IST)
+
 
 _MODEL_CACHE = {"value": None, "expires_at": 0.0}
 _VISION_MODEL_CACHE = {"value": None, "expires_at": 0.0}
@@ -260,6 +268,81 @@ def _get_curated_images(query: str, exclude: set[str] | None = None) -> list[str
     return []
 
 
+def _detect_greeting_banner(query: str) -> str:
+    q_low = (query or "").strip().lower()
+    if "good morning" in q_low:
+        return "Good Morning"
+    if "good evening" in q_low:
+        return "Good Evening"
+    return ""
+
+
+def _overlay_greeting_on_image(url: str, banner_text: str) -> str:
+    """Download an image and render a clean greeting banner automatically using Pillow"""
+    if not banner_text or not url or url.startswith("data:"):
+        return url
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+
+        req = urllib.request.Request(url, headers={"User-Agent": "QueryMindAI/1.0"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            raw = resp.read()
+
+        img = Image.open(io.BytesIO(raw)).convert("RGBA")
+        if max(img.size) > 720:
+            img.thumbnail((720, 720), Image.Resampling.LANCZOS)
+
+        w, h = img.size
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        font_size = max(18, min(w // 12, 42))
+        font = None
+        for fname in ("arialbd.ttf", "DejaVuSans-Bold.ttf", "arial.ttf"):
+            try:
+                font = ImageFont.truetype(fname, font_size)
+                break
+            except Exception:
+                continue
+        if font is None:
+            font = ImageFont.load_default()
+
+        bbox = draw.textbbox((0, 0), banner_text, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        pad_x, pad_y = max(14, w // 36), max(8, h // 55)
+        box_w = min(w - 16, tw + pad_x * 2)
+        box_h = th + pad_y * 2
+        box_x = max(8, (w - box_w) // 2)
+        box_y = max(10, h - box_h - max(12, h // 22))
+
+        draw.rounded_rectangle(
+            [box_x, box_y, box_x + box_w, box_y + box_h],
+            radius=14,
+            fill=(15, 23, 42, 195),
+            outline=(255, 223, 0, 235),
+            width=2,
+        )
+        tx = box_x + (box_w - tw) // 2 - bbox[0]
+        ty = box_y + (box_h - th) // 2 - bbox[1]
+        draw.text((tx + 2, ty + 2), banner_text, fill=(0, 0, 0, 220), font=font)
+        draw.text((tx, ty), banner_text, fill=(255, 235, 130, 255), font=font)
+
+        composed = Image.alpha_composite(img, overlay).convert("RGB")
+        buf = io.BytesIO()
+        composed.save(buf, format="JPEG", quality=85)
+        b64_str = base64.b64encode(buf.getvalue()).decode("utf-8")
+        return f"data:image/jpeg;base64,{b64_str}"
+    except Exception:
+        return url
+
+
+def _apply_auto_image_banners(query: str, urls: list[str]) -> list[str]:
+    banner = _detect_greeting_banner(query)
+    if not banner or not urls:
+        return urls
+    return [_overlay_greeting_on_image(u, banner) for u in urls]
+
+
 def search_internet(query: str, wiki_topic: str = "") -> dict:
     """Fetch live web snippets, sports scores/news, and images quickly"""
     web_results = []
@@ -314,7 +397,8 @@ def search_internet(query: str, wiki_topic: str = "") -> dict:
         if wiki_imgs:
             image_urls = wiki_imgs
 
-    return {"snippets": "\n".join(web_results), "images": image_urls[:3]}
+    final_images = _apply_auto_image_banners(query, image_urls[:3])
+    return {"snippets": "\n".join(web_results), "images": final_images}
 
 
 def regenerate_web_images(query: str, exclude_urls: list) -> list:
@@ -324,7 +408,7 @@ def regenerate_web_images(query: str, exclude_urls: list) -> list:
 
     curated = _get_curated_images(clean_query, excluded)
     if curated:
-        return curated
+        return _apply_auto_image_banners(clean_query, curated)
 
     new_images = []
     try:
@@ -345,7 +429,8 @@ def regenerate_web_images(query: str, exclude_urls: list) -> list:
                     break
     except Exception as e:
         print(f"Image regenerate warning: {e}")
-    return new_images if new_images else list(excluded)[:3]
+    result_urls = new_images if new_images else list(excluded)[:3]
+    return _apply_auto_image_banners(clean_query, result_urls)
 
 
 def transcribe_audio_file(audio_bytes: bytes, filename: str = "voice.wav") -> str:
@@ -757,8 +842,8 @@ def analyze_question(question: str, schema: str, chat_history: list) -> dict:
         return {"mode": "chat"}
 
     history_text = "\n".join([f"{m['role']}: {m['content']}" for m in chat_history[-3:]])
-    now = datetime.now()
-    today_str = now.strftime("%A, %B %d, %Y at %I:%M %p")
+    now = get_ist_now()
+    today_str = now.strftime("%A, %B %d, %Y at %I:%M %p IST")
     current_year = now.year
 
     prompt = f"""
@@ -812,7 +897,7 @@ def fix_sql_query(question: str, schema: str, bad_sql: str, db_error: str) -> st
 
 def generate_chat_answer(question: str, chat_history: list) -> str:
     history_text = "\n".join([f"{m['role']}: {m['content']}" for m in chat_history[-3:]])
-    today_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
+    today_str = get_ist_now().strftime("%A, %B %d, %Y at %I:%M %p IST")
     q_low = (question or "").lower()
     is_code_or_project = any(
         w in q_low
@@ -861,7 +946,7 @@ def generate_final_answer(question: str, sql_query: str, db_data: list) -> str:
 
 
 def generate_web_answer(question: str, snippets: str) -> str:
-    today_str = datetime.now().strftime("%A, %B %d, %Y at %I:%M %p")
+    today_str = get_ist_now().strftime("%A, %B %d, %Y at %I:%M %p IST")
     q_low = (question or "").lower()
     is_image_query = any(w in q_low for w in ["image", "images", "photo", "photos", "picture", "pictures", "wallpaper", "wallpapers", "pic"])
     is_sports_query = any(w in q_low for w in ["cricket", "score", "scores", "match", "ipl", "t20", "odi", "test", "world cup", "vs", "football"])
@@ -900,4 +985,5 @@ def generate_web_answer(question: str, snippets: str) -> str:
     Search Results:
     {snippets if snippets.strip() else "No live snippets returned; provide the best factual overview directly."}
     """
+    return call_groq_safe(prompt, json_mode=False, temperature=0.2, max_tokens=450)
     return call_groq_safe(prompt, json_mode=False, temperature=0.2, max_tokens=450)
