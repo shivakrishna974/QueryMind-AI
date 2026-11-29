@@ -683,6 +683,11 @@ def render_product_cards(data, msg_idx: int):
                                     key=f"dl_prod_{msg_idx}_{idx}",
                                     use_container_width=True,
                                 )
+                            else:
+                                try:
+                                    st.image(img_url, width=180)
+                                except Exception:
+                                    pass
                         st.markdown(f"**{item.get('product_name', 'Product')}**")
                         if item.get("price") is not None:
                             try:
@@ -695,26 +700,25 @@ def render_product_cards(data, msg_idx: int):
 def render_web_images(images: list, msg_idx: int, user_query: str):
     clean_q = _clean_image_query(user_query)
     if images and isinstance(images, list):
-        valid_items = []
-        for idx, url in enumerate(images[:3]):
-            img_bytes = fetch_image_bytes(url)
-            if img_bytes:
-                valid_items.append((idx, url, img_bytes))
-
-        if valid_items:
+        items_to_show = images[:3]
+        if items_to_show:
             cols = st.columns(3)
-            for col_i, (orig_idx, url, img_bytes) in enumerate(valid_items):
-                with cols[col_i % 3]:
+            for idx, url in enumerate(items_to_show):
+                with cols[idx % 3]:
+                    img_bytes = fetch_image_bytes(url)
                     try:
-                        st.image(img_bytes, width=200)
-                        st.download_button(
-                            "⬇️ Download",
-                            data=img_bytes,
-                            file_name=f"querymind_img_{orig_idx + 1}.jpg",
-                            mime="image/jpeg",
-                            key=f"dl_web_{msg_idx}_{orig_idx}",
-                            use_container_width=True,
-                        )
+                        if img_bytes:
+                            st.image(img_bytes, width=200)
+                            st.download_button(
+                                "⬇️ Download",
+                                data=img_bytes,
+                                file_name=f"querymind_img_{idx + 1}.jpg",
+                                mime="image/jpeg",
+                                key=f"dl_web_{msg_idx}_{idx}",
+                                use_container_width=True,
+                            )
+                        else:
+                            st.image(url, width=200)
                     except Exception:
                         pass
 
