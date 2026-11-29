@@ -22,7 +22,7 @@ _CACHE_TTL_SECONDS = 900.0
 BLOCKED_IMG_WORDS = [
     "waheguru", "onkar", "punjabi", "gurpurab", "sikh", "golden-temple",
     "shiva", "hanuman", "ganesh", "ram", "krishna", "allah", "jesus",
-    "coin", "badge", "pineapple", "can"
+    "coin", "badge", "pineapple", "can", "guardian", "season", "poster", "angel"
 ]
 
 
@@ -208,27 +208,28 @@ def _is_valid_image_url(url: str, title: str = "", blocked_words: list[str] | No
     if blocked_words and any(bw in u_low or bw in t_low for bw in blocked_words):
         return False
 
-    bad_exts = (".svg", ".gif", ".php", ".asp", ".aspx", ".html", ".htm")
     path_only = u_low.split("?", 1)[0]
+    bad_exts = (".svg", ".gif", ".php", ".asp", ".aspx", ".html", ".htm")
     if path_only.endswith(bad_exts):
         return False
 
-    return True
+    valid_exts = (".jpg", ".jpeg", ".png", ".webp")
+    return path_only.endswith(valid_exts)
 
 
 def _build_image_queries(query: str) -> list[str]:
     q_low = (query or "").strip().lower()
     if "good morning" in q_low:
         return [
-            "good morning sunrise flowers nature",
-            "good morning morning dew scenery",
-            "good morning coffee sunrise landscape",
+            "morning sunrise nature landscape",
+            "sunrise over mountains sky",
+            "morning coffee sunlight nature",
         ]
     if "good evening" in q_low:
         return [
-            "good evening sunset sky nature",
-            "sunset scenery evening clouds",
-            query,
+            "sunset sky nature landscape",
+            "evening sunset clouds horizon",
+            "golden hour sunset nature",
         ]
     return [query]
 
