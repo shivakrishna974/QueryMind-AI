@@ -7,6 +7,8 @@ import urllib.request
 import streamlit as st
 import requests
 
+BACKEND_URL = os.getenv("BACKEND_URL", "http://127.0.0.1:8000").rstrip("/")
+
 try:
     from gtts import gTTS
     HAS_GTTS = True
@@ -698,7 +700,7 @@ def render_web_images(images: list, msg_idx: int, user_query: str):
             with st.spinner("Fetching new images..."):
                 try:
                     r = requests.post(
-                        "http://127.0.0.1:8000/regenerate-images",
+                        f"{BACKEND_URL}/regenerate-images",
                         json={"query": user_query, "exclude_urls": images},
                         timeout=20,
                     )
@@ -773,7 +775,7 @@ for m_idx, msg in enumerate(current_session["messages"]):
                     "⬇️ Download Audio (MP3)",
                     data=aud_bytes,
                     file_name="querymind_extracted_audio.mp3",
-                    mime="audio/mp3",
+                    mime="audio/mpeg",
                     key=f"dl_aud_{m_idx}",
                 )
             except Exception:
@@ -893,7 +895,7 @@ if audio_val is not None:
         with st.spinner("🎙️ Listening..."):
             try:
                 files = {"file": ("voice.wav", audio_bytes, "audio/wav")}
-                tr_res = requests.post("http://127.0.0.1:8000/transcribe", files=files, timeout=25)
+                tr_res = requests.post(f"{BACKEND_URL}/transcribe", files=files, timeout=25)
                 if tr_res.status_code == 200:
                     voice_prompt = tr_res.json().get("text", "").strip()
             except Exception as e:
@@ -948,7 +950,7 @@ if prompt:
             try:
                 if file_to_send is not None:
                     res = requests.post(
-                        "http://127.0.0.1:8000/analyze-file",
+                        f"{BACKEND_URL}/analyze-file",
                         files={"file": file_to_send},
                         data={"question": clean_display},
                         timeout=180
@@ -971,7 +973,7 @@ if prompt:
                         mode_prefix = "[Answer as a coding assistant] "
 
                     res = requests.post(
-                        "http://127.0.0.1:8000/chat",
+                        f"{BACKEND_URL}/chat",
                         json={"question": mode_prefix + clean_display, "history": history_payload},
                         timeout=30
                     )
