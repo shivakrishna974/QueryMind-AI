@@ -1,4 +1,5 @@
 import base64
+import io
 import os
 import random
 import time
@@ -6,10 +7,12 @@ import urllib.parse
 from datetime import datetime, timezone, timedelta
 from html.parser import HTMLParser
 import requests
+from pypdf import PdfReader
 from flask import Flask, request, render_template_string, session, redirect, url_for, Response, jsonify
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-secret-key-2026")
+app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB PDF limit
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 POLLINATIONS_API_KEY = os.environ.get(
@@ -23,6 +26,20 @@ IST = timezone(timedelta(hours=5, minutes=30))
 def get_current_ist_str() -> str:
     now_ist = datetime.now(IST)
     return now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
+
+
+def extract_pdf_text(file_storage, max_chars: int = 18000) -> tuple[str, int]:
+    data = file_storage.read()
+    reader = PdfReader(io.BytesIO(data))
+    pages_text = []
+    for idx, page in enumerate(reader.pages):
+        txt = (page.extract_text() or "").strip()
+        if txt:
+            pages_text.append(f"[Page {idx + 1}]\n{txt}")
+        if sum(len(p) for p in pages_text) >= max_chars:
+            break
+    full_text = "\n\n".join(pages_text)[:max_chars]
+    return full_text, len(reader.pages)
 
 
 class _DDGParser(HTMLParser):
@@ -100,7 +117,7 @@ def _is_rate_limit_image(img_bytes: bytes) -> bool:
     if not img_bytes or len(img_bytes) < 500:
         return True
     head = img_bytes[:400].lower()
-    if b"<svg" in head or b"free limit reached" in head or b"busy right now" in head or b"pollinations" in head and b"limit" in head:
+    if b"<svg" in head or b"free limit reached" in head or b"busy right now" in head or (b"pollinations" in head and b"limit" in head):
         return True
     return False
 
@@ -114,7 +131,6 @@ def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
         f"?width=1024&height=768&seed={seed}&model=flux&nologo=true{key_param}"
     )
 
-    # 1. Pollinations with retry
     for attempt in range(2):
         try:
             r = requests.get(pollinations_url, timeout=35)
@@ -127,7 +143,6 @@ def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
         if attempt == 0:
             time.sleep(2.5)
 
-    # 2. Hugging Face Inference fallback (when HF_TOKEN is configured)
     if HF_TOKEN:
         try:
             hf_resp = requests.post(
@@ -429,6 +444,8 @@ TPL = """<!DOCTYPE html>
   }
   .md-body p { margin-bottom: 8px; }
   .md-body p:last-child { margin-bottom: 0; }
+  .md-body ul, .md-body ol { padding-left: 20px; margin-bottom: 8px; }
+  .md-body li { margin-bottom: 4px; }
   .md-body pre {
     background: #0f172a;
     color: #e2e8f0;
@@ -482,13 +499,68 @@ TPL = """<!DOCTYPE html>
   }
   .retry-btn:hover { background: #f1f5f9; }
 
-  /* Pill Input Bar */
+  /* Pill Input Bar + Plus Popover + File Chip */
+  .input-wrap {
+    position: relative;
+    margin-top: auto;
+    padding-top: 8px;
+  }
+  .file-chip {
+    display: none;
+    align-items: center;
+    gap: 8px;
+    background: #eff6ff;
+    border: 1px solid #bfdbfe;
+    color: #1d4ed8;
+    font-size: 12.5px;
+    font-weight: 500;
+    padding: 6px 12px;
+    border-radius: 999px;
+    margin-bottom: 8px;
+    width: fit-content;
+  }
+  .file-chip.show { display: inline-flex; }
+  .file-chip button {
+    background: none;
+    border: none;
+    color: #1d4ed8;
+    font-weight: 700;
+    cursor: pointer;
+    font-size: 13px;
+  }
+  .plus-menu {
+    display: none;
+    position: absolute;
+    bottom: 54px;
+    left: 0;
+    background: #ffffff;
+    border: 1px solid #e5e7eb;
+    border-radius: 14px;
+    box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
+    padding: 6px;
+    width: 245px;
+    z-index: 80;
+  }
+  .plus-menu.open { display: flex; flex-direction: column; gap: 2px; }
+  .plus-item {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    width: 100%;
+    padding: 9px 12px;
+    border: none;
+    background: transparent;
+    border-radius: 10px;
+    font-size: 13.5px;
+    color: #1f2937;
+    text-align: left;
+    cursor: pointer;
+  }
+  .plus-item:hover { background: #f1f5f9; }
   .input-bar {
     display: flex;
     align-items: center;
     gap: 10px;
-    margin-top: auto;
-    padding-top: 8px;
   }
   .circle-btn {
     width: 38px;
@@ -497,13 +569,14 @@ TPL = """<!DOCTYPE html>
     border: 1px solid #e5e7eb;
     background: #ffffff;
     color: #4b5563;
-    font-size: 18px;
+    font-size: 20px;
     display: flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
     flex-shrink: 0;
   }
+  .circle-btn:hover { background: #f8fafc; }
   .pill-input {
     flex: 1;
     padding: 11px 18px;
@@ -607,7 +680,7 @@ TPL = """<!DOCTYPE html>
   <div class="container">
     <div class="hero-banner">
       <div class="hero-title">🧠 QueryMind AI</div>
-      <div class="hero-sub">Groq LLM Chat • Live Web Search • HD Image Generation</div>
+      <div class="hero-sub">Groq LLM Chat • Live Web Search • PDF Summary • HD Image</div>
     </div>
 
     <div class="divider"></div>
@@ -616,7 +689,7 @@ TPL = """<!DOCTYPE html>
       {% if not messages %}
       <div class="msg-row">
         <div class="bot-icon">🧠</div>
-        <div class="bubble md-body">Hi! This is <strong>QueryMind AI</strong>. Ask anything — answers pull live information from the web automatically, or ask me to generate an image.</div>
+        <div class="bubble md-body">Hi! This is <strong>QueryMind AI</strong>. Ask me anything.</div>
       </div>
       {% endif %}
 
@@ -641,11 +714,27 @@ TPL = """<!DOCTYPE html>
       {% endfor %}
     </div>
 
-    <form class="input-bar" method="POST" action="/">
-      <button type="button" class="circle-btn" onclick="insertImageHint()" title="Image Prompt">+</button>
-      <input id="promptInput" class="pill-input" type="text" name="prompt" placeholder="Ask QueryMind AI..." required autofocus>
-      <button type="submit" class="send-circle" title="Send">➤</button>
-    </form>
+    <div class="input-wrap">
+      <div id="fileChip" class="file-chip">
+        <span id="fileNameSpan">📄 document.pdf</span>
+        <button type="button" onclick="clearPdfFile()" title="Remove PDF">✕</button>
+      </div>
+
+      <div id="plusMenu" class="plus-menu">
+        <button type="button" class="plus-item" onclick="triggerPdfUpload()">📄 Upload PDF (Bullet Summary)</button>
+        <button type="button" class="plus-item" onclick="selectTool('Good night image with glowing moon and stars')">🖼️ Generate Image</button>
+        <button type="button" class="plus-item" onclick="selectTool('Write Python code for a simple Flask route')">💻 Write Code</button>
+        <button type="button" class="plus-item" onclick="selectTool('current time and date')">🕒 Current Time &amp; Date</button>
+        <button type="button" class="plus-item" onclick="selectTool('Latest AI news today')">🌐 Web Search</button>
+      </div>
+
+      <form class="input-bar" method="POST" action="/" enctype="multipart/form-data">
+        <input id="pdfInput" type="file" name="pdf_file" accept=".pdf,application/pdf" style="display:none;" onchange="onPdfSelected()">
+        <button type="button" class="circle-btn" onclick="togglePlusMenu(event)" title="Tools & Upload">+</button>
+        <input id="promptInput" class="pill-input" type="text" name="prompt" placeholder="Ask QueryMind AI..." autofocus>
+        <button type="submit" class="send-circle" title="Send">➤</button>
+      </form>
+    </div>
   </div>
 </main>
 
@@ -654,11 +743,45 @@ TPL = """<!DOCTYPE html>
     document.getElementById('sidebar').classList.toggle('open');
     document.getElementById('overlay').classList.toggle('open');
   }
-  function insertImageHint() {
+  function togglePlusMenu(e) {
+    e.stopPropagation();
+    document.getElementById('plusMenu').classList.toggle('open');
+  }
+  function selectTool(text) {
     const inp = document.getElementById('promptInput');
-    inp.value = 'Good night image with glowing moon and stars';
+    inp.value = text;
+    document.getElementById('plusMenu').classList.remove('open');
     inp.focus();
   }
+  function triggerPdfUpload() {
+    document.getElementById('plusMenu').classList.remove('open');
+    document.getElementById('pdfInput').click();
+  }
+  function onPdfSelected() {
+    const fileInp = document.getElementById('pdfInput');
+    const chip = document.getElementById('fileChip');
+    const nameSpan = document.getElementById('fileNameSpan');
+    const promptInp = document.getElementById('promptInput');
+    if (fileInp.files && fileInp.files[0]) {
+      nameSpan.textContent = '📄 ' + fileInp.files[0].name;
+      chip.classList.add('show');
+      if (!promptInp.value.trim()) {
+        promptInp.value = 'Summarize this PDF in clear bullet points';
+      }
+      promptInp.focus();
+    }
+  }
+  function clearPdfFile() {
+    const fileInp = document.getElementById('pdfInput');
+    fileInp.value = '';
+    document.getElementById('fileChip').classList.remove('show');
+  }
+  document.addEventListener('click', (e) => {
+    const menu = document.getElementById('plusMenu');
+    if (menu && !menu.contains(e.target)) {
+      menu.classList.remove('open');
+    }
+  });
   async function loadGeneratedBox(box) {
     const prompt = box.getAttribute('data-prompt');
     const seed = box.getAttribute('data-seed') || String(Math.floor(Math.random() * 999999));
@@ -791,7 +914,51 @@ def home():
 
     if request.method == "POST":
         q = (request.form.get("prompt") or "").strip()
-        if q:
+        pdf_file = request.files.get("pdf_file")
+        has_pdf = bool(pdf_file and pdf_file.filename and pdf_file.filename.lower().endswith(".pdf"))
+
+        if has_pdf:
+            fname = pdf_file.filename
+            user_prompt = q or "Summarize this PDF in clear bullet points"
+            messages.append({"role": "user", "text": f"📄 **{fname}**\n{user_prompt}"})
+            if len(messages) == 1:
+                recent_titles = ([f"PDF: {fname[:22]}"] + recent_titles)[:5]
+
+            try:
+                pdf_text, total_pages = extract_pdf_text(pdf_file)
+                if not pdf_text.strip():
+                    messages.append({
+                        "role": "assistant",
+                        "text": f"Could not extract selectable text from **{fname}** (it may be a scanned/image-only PDF).",
+                    })
+                else:
+                    sys_prompt = (
+                        "You are QueryMind AI, an expert document analyst. "
+                        "Provide a clear, well-structured bullet-point summary of the uploaded PDF content. "
+                        "Use concise bold lead-ins for each bullet point, highlight key takeaways, numbers, dates, and conclusions. "
+                        "Stay strictly faithful to the document text."
+                    )
+                    combined_user = (
+                        f"Document Name: {fname} (Total Pages: {total_pages})\n"
+                        f"User Instruction: {user_prompt}\n\n"
+                        f"Extracted PDF Content:\n{pdf_text}"
+                    )
+                    ans, model_used = call_groq(sys_prompt, combined_user)
+                    tag = f"\n\n*[PDF Summary • {total_pages} page(s) • Model: {model_used}]*" if model_used else ""
+                    messages.append({
+                        "role": "assistant",
+                        "text": f"{ans}{tag}",
+                    })
+            except Exception as e:
+                messages.append({
+                    "role": "assistant",
+                    "text": f"Error reading PDF **{fname}**: {e}",
+                })
+
+            session["messages"] = messages[-20:]
+            session["recent_titles"] = recent_titles
+
+        elif q:
             messages.append({"role": "user", "text": q})
             if len(messages) == 1:
                 recent_titles = ([q[:28]] + recent_titles)[:5]
