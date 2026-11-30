@@ -8,11 +8,13 @@ from datetime import datetime, timezone, timedelta
 from html.parser import HTMLParser
 import requests
 from pypdf import PdfReader
+from docx import Document as DocxDocument
+from pptx import Presentation
 from flask import Flask, request, render_template_string, session, redirect, url_for, Response, jsonify
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-secret-key-2026")
-app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB PDF limit
+app.config["MAX_CONTENT_LENGTH"] = 15 * 1024 * 1024  # 15 MB upload limit
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 POLLINATIONS_API_KEY = os.environ.get(
@@ -21,6 +23,7 @@ POLLINATIONS_API_KEY = os.environ.get(
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
+ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
 
 
 def get_current_ist_str() -> str:
@@ -28,18 +31,50 @@ def get_current_ist_str() -> str:
     return now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
 
 
-def extract_pdf_text(file_storage, max_chars: int = 18000) -> tuple[str, int]:
-    data = file_storage.read()
-    reader = PdfReader(io.BytesIO(data))
-    pages_text = []
-    for idx, page in enumerate(reader.pages):
-        txt = (page.extract_text() or "").strip()
-        if txt:
-            pages_text.append(f"[Page {idx + 1}]\n{txt}")
-        if sum(len(p) for p in pages_text) >= max_chars:
-            break
-    full_text = "\n\n".join(pages_text)[:max_chars]
-    return full_text, len(reader.pages)
+def extract_document_text(file_storage, ext: str, max_chars: int = 18000) -> tuple[str, str]:
+    raw = file_storage.read()
+    if ext == ".txt":
+        txt = raw.decode("utf-8", errors="replace").strip()
+        return txt[:max_chars], "TXT File"
+
+    if ext == ".pdf":
+        reader = PdfReader(io.BytesIO(raw))
+        parts = []
+        for idx, page in enumerate(reader.pages):
+            t = (page.extract_text() or "").strip()
+            if t:
+                parts.append(f"[Page {idx + 1}]\n{t}")
+            if sum(len(p) for p in parts) >= max_chars:
+                break
+        return "\n\n".join(parts)[:max_chars], f"{len(reader.pages)} page(s)"
+
+    if ext == ".docx":
+        doc = DocxDocument(io.BytesIO(raw))
+        parts = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+        for tbl in doc.tables:
+            for row in tbl.rows:
+                cells = [c.text.strip() for c in row.cells if c.text.strip()]
+                if cells:
+                    parts.append(" | ".join(cells))
+        return "\n".join(parts)[:max_chars], "DOCX Document"
+
+    if ext == ".pptx":
+        prs = Presentation(io.BytesIO(raw))
+        parts = []
+        for s_idx, slide in enumerate(prs.slides, start=1):
+            s_lines = []
+            for shape in slide.shapes:
+                if shape.has_text_frame:
+                    t = shape.text_frame.text.strip()
+                    if t:
+                        s_lines.append(t)
+            if s_lines:
+                parts.append(f"[Slide {s_idx}]\n" + "\n".join(s_lines))
+            if sum(len(p) for p in parts) >= max_chars:
+                break
+        return "\n\n".join(parts)[:max_chars], f"{len(prs.slides)} slide(s)"
+
+    return "", "Unsupported"
 
 
 class _DDGParser(HTMLParser):
@@ -87,30 +122,143 @@ class _DDGParser(HTMLParser):
 
 
 def search_web(query: str, max_results: int = 5) -> list[dict]:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    results: list[dict] = []
+
+    for method in ("post", "get"):
+        try:
+            if method == "post":
+                resp = requests.post(
+                    "https://html.duckduckgo.com/html/",
+                    data={"q": query, "kl": "in-en"},
+                    headers=headers,
+                    timeout=12,
+                )
+            else:
+                resp = requests.get(
+                    "https://html.duckduckgo.com/html/",
+                    params={"q": query, "kl": "in-en"},
+                    headers=headers,
+                    timeout=12,
+                )
+            if resp.status_code == 200 and "anomaly-modal" not in resp.text.lower():
+                parser = _DDGParser()
+                parser.feed(resp.text)
+                for item in parser.results:
+                    if "duckduckgo.com" in item["url"]:
+                        continue
+                    results.append(item)
+                    if len(results) >= max_results:
+                        return results
+                if results:
+                    return results
+        except Exception:
+            pass
+
     try:
-        resp = requests.post(
-            "https://html.duckduckgo.com/html/",
-            data={"q": query},
-            headers={
-                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
-                "Accept-Language": "en-US,en;q=0.9",
-            },
-            timeout=12,
+        ddg_json = requests.get(
+            "https://api.duckduckgo.com/",
+            params={"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"},
+            headers={"User-Agent": headers["User-Agent"]},
+            timeout=10,
         )
-        if resp.status_code != 200:
-            return []
-        parser = _DDGParser()
-        parser.feed(resp.text)
-        cleaned = []
-        for item in parser.results:
-            if "duckduckgo.com" in item["url"]:
-                continue
-            cleaned.append(item)
-            if len(cleaned) >= max_results:
-                break
-        return cleaned
+        if ddg_json.status_code == 200:
+            payload = ddg_json.json()
+            if payload.get("AbstractText"):
+                results.append({
+                    "title": payload.get("Heading") or query,
+                    "url": payload.get("AbstractURL") or "https://duckduckgo.com",
+                    "snippet": payload.get("AbstractText"),
+                })
+            for topic in payload.get("RelatedTopics", [])[:max_results]:
+                if isinstance(topic, dict) and topic.get("Text"):
+                    results.append({
+                        "title": topic.get("Text")[:65],
+                        "url": topic.get("FirstURL") or "https://duckduckgo.com",
+                        "snippet": topic.get("Text"),
+                    })
+            if results:
+                return results[:max_results]
     except Exception:
-        return []
+        pass
+
+    return results[:max_results]
+
+
+def search_sources_images(query: str, limit: int = 4) -> list[dict]:
+    """Pulls image candidates & links from Wikipedia (Wikimedia Commons), Pinterest, and Web."""
+    found: list[dict] = []
+
+    # 1. Wikipedia / Wikimedia Commons images
+    try:
+        wm = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": f"File:{query}",
+                "gsrnamespace": "6",
+                "gsrlimit": limit,
+                "prop": "imageinfo",
+                "iiprop": "url|extmetadata",
+                "iiurlwidth": 800,
+                "format": "json",
+            },
+            headers={"User-Agent": "QueryMindAI/1.0"},
+            timeout=10,
+        )
+        if wm.status_code == 200:
+            pages = wm.json().get("query", {}).get("pages", {})
+            for p in pages.values():
+                title = (p.get("title") or "").replace("File:", "")
+                ii_list = p.get("imageinfo") or []
+                if ii_list:
+                    info = ii_list[0]
+                    img_u = info.get("thumburl") or info.get("url")
+                    page_u = info.get("descriptionurl") or f"https://commons.wikimedia.org/wiki/{urllib.parse.quote(p.get('title', ''))}"
+                    if img_u and img_u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                        found.append({
+                            "source": "Wikipedia / Wikimedia",
+                            "title": title,
+                            "img_url": img_u,
+                            "page_url": page_u,
+                        })
+    except Exception:
+        pass
+
+    # 2. Pinterest & Internet results via web search
+    pin_hits = search_web(f"site:pinterest.com {query}", max_results=2)
+    for h in pin_hits:
+        found.append({
+            "source": "Pinterest",
+            "title": h["title"],
+            "img_url": "",
+            "page_url": h["url"],
+        })
+
+    web_hits = search_web(f"{query} photo image", max_results=2)
+    for h in web_hits:
+        u = h["url"]
+        if any(u.lower().endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp")):
+            found.append({
+                "source": "Internet",
+                "title": h["title"],
+                "img_url": u,
+                "page_url": u,
+            })
+        else:
+            found.append({
+                "source": "Internet",
+                "title": h["title"],
+                "img_url": "",
+                "page_url": u,
+            })
+
+    return found[:limit]
 
 
 def _is_rate_limit_image(img_bytes: bytes) -> bool:
@@ -468,6 +616,47 @@ TPL = """<!DOCTYPE html>
     padding: 0;
     color: inherit;
   }
+  .ref-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+    margin-bottom: 10px;
+  }
+  .ref-card {
+    background: #f8fafc;
+    border: 1px solid #e5e7eb;
+    border-radius: 12px;
+    padding: 8px;
+    font-size: 12.5px;
+  }
+  .ref-card img {
+    width: 100%;
+    height: 130px;
+    object-fit: cover;
+    border-radius: 8px;
+    margin-bottom: 6px;
+    display: block;
+  }
+  .ref-badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    color: #1d4ed8;
+    background: #eff6ff;
+    padding: 2px 7px;
+    border-radius: 999px;
+    margin-bottom: 4px;
+  }
+  .ref-title {
+    color: #111827;
+    font-weight: 600;
+    display: block;
+    text-decoration: none;
+    margin-top: 2px;
+    word-break: break-word;
+  }
+  .ref-title:hover { text-decoration: underline; }
   .gen-img-box {
     margin-top: 10px;
     background: #f8fafc;
@@ -538,7 +727,7 @@ TPL = """<!DOCTYPE html>
     border-radius: 14px;
     box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
     padding: 6px;
-    width: 245px;
+    width: 265px;
     z-index: 80;
   }
   .plus-menu.open { display: flex; flex-direction: column; gap: 2px; }
@@ -614,7 +803,6 @@ TPL = """<!DOCTYPE html>
     z-index: 90;
   }
 
-  /* Mobile Responsive */
   @media (max-width: 768px) {
     .sidebar {
       position: fixed;
@@ -680,7 +868,7 @@ TPL = """<!DOCTYPE html>
   <div class="container">
     <div class="hero-banner">
       <div class="hero-title">🧠 QueryMind AI</div>
-      <div class="hero-sub">Groq LLM Chat • Live Web Search • PDF Summary • HD Image</div>
+      <div class="hero-sub">Groq LLM • Live Web Search • Docs (PDF/DOCX/PPTX/IMG/TXT) • Disease Check • Images</div>
     </div>
 
     <div class="divider"></div>
@@ -703,9 +891,24 @@ TPL = """<!DOCTYPE html>
           <div class="bot-icon">🧠</div>
           <div class="bubble">
             <div class="md-body raw-md">{{ m.text }}</div>
+
+            {% if m.web_images %}
+            <div class="ref-grid">
+              {% for item in m.web_images %}
+              <div class="ref-card">
+                <span class="ref-badge">{{ item.source }}</span>
+                {% if item.img_url %}
+                <img src="{{ item.img_url }}" alt="{{ item.title }}" loading="lazy" onerror="this.style.display='none'">
+                {% endif %}
+                <a class="ref-title" href="{{ item.page_url }}" target="_blank" rel="noopener noreferrer">{{ item.title }} ↗</a>
+              </div>
+              {% endfor %}
+            </div>
+            {% endif %}
+
             {% if m.img_prompt %}
             <div class="gen-img-box" data-prompt="{{ m.img_prompt }}" data-seed="{{ m.img_seed }}">
-              <div class="img-status">Generating image (with auto-retry &amp; fallback)...</div>
+              <div class="img-status">Generating AI image (with auto-retry &amp; fallback)...</div>
             </div>
             {% endif %}
           </div>
@@ -716,20 +919,21 @@ TPL = """<!DOCTYPE html>
 
     <div class="input-wrap">
       <div id="fileChip" class="file-chip">
-        <span id="fileNameSpan">📄 document.pdf</span>
-        <button type="button" onclick="clearPdfFile()" title="Remove PDF">✕</button>
+        <span id="fileNameSpan">📄 file</span>
+        <button type="button" onclick="clearUploadFile()" title="Remove file">✕</button>
       </div>
 
       <div id="plusMenu" class="plus-menu">
-        <button type="button" class="plus-item" onclick="triggerPdfUpload()">📄 Upload PDF (Bullet Summary)</button>
-        <button type="button" class="plus-item" onclick="selectTool('Good night image with glowing moon and stars')">🖼️ Generate Image</button>
+        <button type="button" class="plus-item" onclick="triggerFileUpload()">📎 Upload File (PDF/DOCX/PPTX/PNG/JPG/TXT)</button>
+        <button type="button" class="plus-item" onclick="selectTool('Disease prediction check: I have fever, cough, and body ache for 2 days. Possible conditions and precautions?')">🩺 Disease Prediction</button>
+        <button type="button" class="plus-item" onclick="selectTool('Good night image with glowing moon and stars')">🖼️ Image (Wiki / Pinterest / AI)</button>
         <button type="button" class="plus-item" onclick="selectTool('Write Python code for a simple Flask route')">💻 Write Code</button>
         <button type="button" class="plus-item" onclick="selectTool('current time and date')">🕒 Current Time &amp; Date</button>
         <button type="button" class="plus-item" onclick="selectTool('Latest AI news today')">🌐 Web Search</button>
       </div>
 
       <form class="input-bar" method="POST" action="/" enctype="multipart/form-data">
-        <input id="pdfInput" type="file" name="pdf_file" accept=".pdf,application/pdf" style="display:none;" onchange="onPdfSelected()">
+        <input id="fileInput" type="file" name="upload_file" accept=".pdf,.docx,.pptx,.txt,.png,.jpg,.jpeg,application/pdf,image/*" style="display:none;" onchange="onFileSelected()">
         <button type="button" class="circle-btn" onclick="togglePlusMenu(event)" title="Tools & Upload">+</button>
         <input id="promptInput" class="pill-input" type="text" name="prompt" placeholder="Ask QueryMind AI..." autofocus>
         <button type="submit" class="send-circle" title="Send">➤</button>
@@ -753,26 +957,26 @@ TPL = """<!DOCTYPE html>
     document.getElementById('plusMenu').classList.remove('open');
     inp.focus();
   }
-  function triggerPdfUpload() {
+  function triggerFileUpload() {
     document.getElementById('plusMenu').classList.remove('open');
-    document.getElementById('pdfInput').click();
+    document.getElementById('fileInput').click();
   }
-  function onPdfSelected() {
-    const fileInp = document.getElementById('pdfInput');
+  function onFileSelected() {
+    const fileInp = document.getElementById('fileInput');
     const chip = document.getElementById('fileChip');
     const nameSpan = document.getElementById('fileNameSpan');
     const promptInp = document.getElementById('promptInput');
     if (fileInp.files && fileInp.files[0]) {
-      nameSpan.textContent = '📄 ' + fileInp.files[0].name;
+      nameSpan.textContent = '📎 ' + fileInp.files[0].name;
       chip.classList.add('show');
       if (!promptInp.value.trim()) {
-        promptInp.value = 'Summarize this PDF in clear bullet points';
+        promptInp.value = 'Summarize this file in clear bullet points';
       }
       promptInp.focus();
     }
   }
-  function clearPdfFile() {
-    const fileInp = document.getElementById('pdfInput');
+  function clearUploadFile() {
+    const fileInp = document.getElementById('fileInput');
     fileInp.value = '';
     document.getElementById('fileChip').classList.remove('show');
   }
@@ -785,7 +989,7 @@ TPL = """<!DOCTYPE html>
   async function loadGeneratedBox(box) {
     const prompt = box.getAttribute('data-prompt');
     const seed = box.getAttribute('data-seed') || String(Math.floor(Math.random() * 999999));
-    box.innerHTML = '<div class="img-status">⏳ Generating visual...</div>';
+    box.innerHTML = '<div class="img-status">⏳ Generating AI visual...</div>';
     try {
       const res = await fetch('/api/image', {
         method: 'POST',
@@ -800,14 +1004,14 @@ TPL = """<!DOCTYPE html>
         `;
       } else {
         box.innerHTML = `
-          <div class="img-status">⚠️ ${data.reason || 'Image service busy right now.'}</div>
-          <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry Image</button>
+          <div class="img-status">⚠️ ${data.reason || 'AI image service busy right now.'}</div>
+          <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
         `;
       }
     } catch (err) {
       box.innerHTML = `
         <div class="img-status">⚠️ Network error while loading image.</div>
-        <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry Image</button>
+        <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
       `;
     }
   }
@@ -890,6 +1094,58 @@ def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
     return f"Groq Request Failed {last_err}", ""
 
 
+def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: str) -> tuple[str, str]:
+    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
+        return "GROQ_API_KEY set cheyyaledu.", ""
+
+    mime = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
+    b64_img = base64.b64encode(img_bytes).decode("utf-8")
+    data_url = f"data:{mime};base64,{b64_img}"
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    vision_models = [
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "meta-llama/llama-4-maverick-17b-128e-instruct",
+    ]
+    for m in vision_models:
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": m,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "You are QueryMind AI. Analyze the uploaded image clearly and provide concise bullet points covering key details, text (if any), and insights.",
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": user_prompt},
+                                {"type": "image_url", "image_url": {"url": data_url}},
+                            ],
+                        },
+                    ],
+                    "temperature": 0.4,
+                },
+                timeout=35,
+            )
+            if r.status_code == 200:
+                reply = r.json()["choices"][0]["message"]["content"].strip()
+                return reply, m
+        except Exception:
+            pass
+
+    return call_groq(
+        "You are QueryMind AI. The user uploaded an image file; respond helpfully in bullet points explaining what details they can share or ask about.",
+        f"Uploaded image ({ext}) with instruction: {user_prompt}",
+    )
+
+
 @app.route("/api/image", methods=["POST"])
 def api_image():
     payload = request.get_json(silent=True) or {}
@@ -914,46 +1170,49 @@ def home():
 
     if request.method == "POST":
         q = (request.form.get("prompt") or "").strip()
-        pdf_file = request.files.get("pdf_file")
-        has_pdf = bool(pdf_file and pdf_file.filename and pdf_file.filename.lower().endswith(".pdf"))
+        up_file = request.files.get("upload_file")
+        fname = (up_file.filename or "").strip() if up_file else ""
+        ext = os.path.splitext(fname.lower())[1] if fname else ""
+        has_file = bool(up_file and fname and ext in ALLOWED_EXTS)
 
-        if has_pdf:
-            fname = pdf_file.filename
-            user_prompt = q or "Summarize this PDF in clear bullet points"
-            messages.append({"role": "user", "text": f"📄 **{fname}**\n{user_prompt}"})
+        if has_file:
+            user_prompt = q or "Summarize this file in clear bullet points"
+            messages.append({"role": "user", "text": f"📎 **{fname}**\n{user_prompt}"})
             if len(messages) == 1:
-                recent_titles = ([f"PDF: {fname[:22]}"] + recent_titles)[:5]
+                recent_titles = ([f"File: {fname[:22]}"] + recent_titles)[:5]
 
-            try:
-                pdf_text, total_pages = extract_pdf_text(pdf_file)
-                if not pdf_text.strip():
+            if ext in (".png", ".jpg", ".jpeg"):
+                img_bytes = up_file.read()
+                ans, model_used = analyze_uploaded_image_with_groq(img_bytes, ext, user_prompt)
+                tag = f"\n\n*[Image Analysis • Model: {model_used}]*" if model_used else ""
+                messages.append({"role": "assistant", "text": f"{ans}{tag}"})
+            else:
+                try:
+                    doc_text, meta_info = extract_document_text(up_file, ext)
+                    if not doc_text.strip():
+                        messages.append({
+                            "role": "assistant",
+                            "text": f"Could not extract text from **{fname}**.",
+                        })
+                    else:
+                        sys_prompt = (
+                            "You are QueryMind AI, an expert document analyst. "
+                            "Provide a clear, well-structured bullet-point summary of the uploaded file content. "
+                            "Use concise bold lead-ins for each bullet point and highlight key takeaways."
+                        )
+                        combined = (
+                            f"File Name: {fname} ({meta_info})\n"
+                            f"User Instruction: {user_prompt}\n\n"
+                            f"Extracted Content:\n{doc_text}"
+                        )
+                        ans, model_used = call_groq(sys_prompt, combined)
+                        tag = f"\n\n*[Bullet Summary • {meta_info} • Model: {model_used}]*" if model_used else ""
+                        messages.append({"role": "assistant", "text": f"{ans}{tag}"})
+                except Exception as e:
                     messages.append({
                         "role": "assistant",
-                        "text": f"Could not extract selectable text from **{fname}** (it may be a scanned/image-only PDF).",
+                        "text": f"Error reading **{fname}**: {e}",
                     })
-                else:
-                    sys_prompt = (
-                        "You are QueryMind AI, an expert document analyst. "
-                        "Provide a clear, well-structured bullet-point summary of the uploaded PDF content. "
-                        "Use concise bold lead-ins for each bullet point, highlight key takeaways, numbers, dates, and conclusions. "
-                        "Stay strictly faithful to the document text."
-                    )
-                    combined_user = (
-                        f"Document Name: {fname} (Total Pages: {total_pages})\n"
-                        f"User Instruction: {user_prompt}\n\n"
-                        f"Extracted PDF Content:\n{pdf_text}"
-                    )
-                    ans, model_used = call_groq(sys_prompt, combined_user)
-                    tag = f"\n\n*[PDF Summary • {total_pages} page(s) • Model: {model_used}]*" if model_used else ""
-                    messages.append({
-                        "role": "assistant",
-                        "text": f"{ans}{tag}",
-                    })
-            except Exception as e:
-                messages.append({
-                    "role": "assistant",
-                    "text": f"Error reading PDF **{fname}**: {e}",
-                })
 
             session["messages"] = messages[-20:]
             session["recent_titles"] = recent_titles
@@ -965,9 +1224,10 @@ def home():
 
             q_lower = q.lower()
             is_time_q = any(w in q_lower for w in ["current time", "current date", "what time", "what date", "today's date", "time now", "date now"])
+            is_disease_q = any(w in q_lower for w in ["disease prediction", "predict disease", "symptoms", "fever", "cough", "pain", "infection", "diagnosis", "health check"])
             is_img = any(
                 w in q_lower
-                for w in ["image", "images", "photo", "picture", "wallpaper", "draw", "pic", "greeting", "scenery", "art", "generate image", "create image"]
+                for w in ["image", "images", "photo", "picture", "wallpaper", "draw", "pic", "greeting", "scenery", "art", "pinterest", "wikipedia", "generate image", "create image"]
             )
 
             if is_time_q and not is_img:
@@ -976,6 +1236,16 @@ def home():
                     "role": "assistant",
                     "text": f"Current Date & Time (IST): **{ist_now}**",
                 })
+            elif is_disease_q and not is_img:
+                sys_prompt = (
+                    "You are QueryMind AI Health Assistant. Based on the user's symptoms or health query, "
+                    "list possible conditions/causes in clear bullet points, suggested self-care/precautions, "
+                    "and red-flag symptoms requiring urgent medical care. Always include a brief note that this "
+                    "is informational and not a medical diagnosis—consult a qualified doctor."
+                )
+                ans, model_used = call_groq(sys_prompt, q)
+                tag = f"\n\n*[Disease Prediction & Triage • Model: {model_used}]*" if model_used else ""
+                messages.append({"role": "assistant", "text": f"{ans}{tag}"})
             elif is_img:
                 sys_prompt = (
                     "Convert the user's request into a single, vivid, concise English image generation prompt "
@@ -986,9 +1256,11 @@ def home():
                 if not model_used:
                     enhanced_prompt = q
                 seed = random.randint(1, 999999)
+                ref_items = search_sources_images(q, limit=4)
                 messages.append({
                     "role": "assistant",
-                    "text": f"**Visual Prompt:** {enhanced_prompt}",
+                    "text": f"**Wikipedia / Pinterest / Internet Results + AI Visual Prompt:** {enhanced_prompt}",
+                    "web_images": ref_items,
                     "img_prompt": enhanced_prompt,
                     "img_seed": seed,
                 })
