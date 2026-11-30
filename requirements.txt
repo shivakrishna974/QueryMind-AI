@@ -1,11 +1,4 @@
-﻿streamlit
-uvicorn
-langchain
-langchain-groq
-langchain-google-genai
-python-dotenv
-sqlalchemy
-flask
+﻿flask
 requests
 gunicorn
 pypdf
