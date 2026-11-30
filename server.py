@@ -1,6 +1,7 @@
 import os
 import random
 import urllib.parse
+from datetime import datetime, timezone, timedelta
 import requests
 from flask import Flask, request, render_template_string, session, redirect, url_for, Response
 
@@ -12,12 +13,21 @@ POLLINATIONS_API_KEY = os.environ.get(
     "POLLINATIONS_API_KEY", "sk_LtbEBcuxcVZZlQcQJgLRIcibEBatMbBJ"
 ).strip()
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def get_current_ist_str() -> str:
+    now_ist = datetime.now(IST)
+    return now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
+
+
 TPL = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
 <title>QueryMind AI</title>
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
@@ -247,14 +257,39 @@ TPL = """<!DOCTYPE html>
     font-size: 14.5px;
     line-height: 1.6;
     color: #1f2937;
-    white-space: pre-wrap;
     max-width: 88%;
+    word-wrap: break-word;
   }
   .msg-row.user .bubble {
     background: #f1f5f9;
     padding: 10px 16px;
     border-radius: 16px;
     color: #111827;
+    white-space: pre-wrap;
+  }
+  .md-body p { margin-bottom: 8px; }
+  .md-body p:last-child { margin-bottom: 0; }
+  .md-body pre {
+    background: #0f172a;
+    color: #e2e8f0;
+    padding: 12px 14px;
+    border-radius: 10px;
+    overflow-x: auto;
+    margin: 10px 0;
+    font-size: 13px;
+    line-height: 1.5;
+  }
+  .md-body code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+    background: #f1f5f9;
+    padding: 2px 5px;
+    border-radius: 5px;
+    font-size: 13px;
+  }
+  .md-body pre code {
+    background: transparent;
+    padding: 0;
+    color: inherit;
   }
   .gen-img-box {
     margin-top: 10px;
@@ -269,6 +304,14 @@ TPL = """<!DOCTYPE html>
     border-radius: 10px;
     display: block;
   }
+  .img-link {
+    display: inline-block;
+    margin-top: 8px;
+    font-size: 12.5px;
+    color: #2563eb;
+    text-decoration: none;
+  }
+  .img-link:hover { text-decoration: underline; }
 
   /* Pill Input Bar */
   .input-bar {
@@ -395,11 +438,11 @@ TPL = """<!DOCTYPE html>
 
     <div class="divider"></div>
 
-    <div class="chat-feed">
+    <div class="chat-feed" id="chatFeed">
       {% if not messages %}
       <div class="msg-row">
         <div class="bot-icon">🧠</div>
-        <div class="bubble">Hi! This is <strong>QueryMind AI</strong>. Ask me anything or describe an image to generate.</div>
+        <div class="bubble md-body">Hi! This is <strong>QueryMind AI</strong>. Ask me anything, request code, check current time, or describe an image to generate.</div>
       </div>
       {% endif %}
 
@@ -411,7 +454,15 @@ TPL = """<!DOCTYPE html>
         {% else %}
         <div class="msg-row">
           <div class="bot-icon">🧠</div>
-          <div class="bubble">{{ m.text }}{% if m.img_url %}<div class="gen-img-box"><img src="{{ m.img_url }}" alt="Generated Visual"></div>{% endif %}</div>
+          <div class="bubble">
+            <div class="md-body raw-md">{{ m.text }}</div>
+            {% if m.img_url %}
+            <div class="gen-img-box">
+              <img src="{{ m.img_url }}" alt="Generated Visual" loading="lazy">
+              <a class="img-link" href="{{ m.img_url }}" target="_blank" rel="noopener noreferrer">Open Full Image ↗</a>
+            </div>
+            {% endif %}
+          </div>
         </div>
         {% endif %}
       {% endfor %}
@@ -435,6 +486,15 @@ TPL = """<!DOCTYPE html>
     inp.value = 'Good night image with glowing moon and stars';
     inp.focus();
   }
+  document.addEventListener('DOMContentLoaded', () => {
+    if (window.marked) {
+      document.querySelectorAll('.raw-md').forEach(el => {
+        el.innerHTML = marked.parse(el.textContent);
+      });
+    }
+    const feed = document.getElementById('chatFeed');
+    if (feed) feed.scrollTop = feed.scrollHeight;
+  });
 </script>
 </body>
 </html>"""
@@ -446,11 +506,10 @@ def get_available_models(headers: dict) -> list:
         if r.status_code == 200:
             items = r.json().get("data", [])
             ids = [m.get("id") for m in items if m.get("id")]
-            chat_models = [
+            return [
                 mid for mid in ids
-                if not any(skip in mid.lower() for skip in ["whisper", "guard", "tts", "playai", "embed"])
+                if not any(skip in mid.lower() for skip in ["whisper", "guard", "tts", "playai", "embed", "allam"])
             ]
-            return chat_models or ids
     except Exception:
         pass
     return []
@@ -467,15 +526,14 @@ def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
 
     candidates = [
         "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
         "openai/gpt-oss-120b",
         "openai/gpt-oss-20b",
-        "qwen/qwen3.8-27b",
-        "llama-3.1-8b-instant",
     ]
     available = get_available_models(headers)
     for m in available:
         if m not in candidates:
-            candidates.insert(0, m)
+            candidates.append(m)
 
     last_err = ""
     for model_name in candidates[:6]:
@@ -489,7 +547,7 @@ def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
                         {"role": "system", "content": system_msg},
                         {"role": "user", "content": user_msg},
                     ],
-                    "temperature": 0.7,
+                    "temperature": 0.6,
                 },
                 timeout=30,
             )
@@ -518,11 +576,20 @@ def home():
             if len(messages) == 1:
                 recent_titles = ([q[:28]] + recent_titles)[:5]
 
+            q_lower = q.lower()
+            is_time_q = any(w in q_lower for w in ["current time", "current date", "what time", "what date", "today's date", "time now", "date now"])
             is_img = any(
-                w in q.lower()
-                for w in ["image", "images", "photo", "picture", "wallpaper", "draw", "pic", "greeting", "scenery", "art"]
+                w in q_lower
+                for w in ["image", "images", "photo", "picture", "wallpaper", "draw", "pic", "greeting", "scenery", "art", "generate image", "create image"]
             )
-            if is_img:
+
+            if is_time_q and not is_img:
+                ist_now = get_current_ist_str()
+                messages.append({
+                    "role": "assistant",
+                    "text": f"Current Date & Time (IST): **{ist_now}**\n\n[Source: Server Clock IST]",
+                })
+            elif is_img:
                 sys_prompt = (
                     "Convert the user's request into a single, vivid, concise English image generation prompt "
                     "(20-30 words). Focus on clean composition, rich lighting, and clear details. "
@@ -545,13 +612,19 @@ def home():
                 )
                 messages.append({
                     "role": "assistant",
-                    "text": f"Visual Prompt: {enhanced_prompt}",
+                    "text": f"**Visual Prompt:** {enhanced_prompt}",
                     "img_url": img_url,
                 })
             else:
-                sys_prompt = "You are QueryMind AI, a helpful and concise assistant."
+                ist_now = get_current_ist_str()
+                sys_prompt = (
+                    f"You are QueryMind AI, a helpful, clear, and concise assistant. "
+                    f"Current date and time in India (IST) is {ist_now}. "
+                    "Respond in English unless the user explicitly asks in another language. "
+                    "Use clean Markdown formatting and fenced code blocks (```language) whenever providing code."
+                )
                 ans, model_used = call_groq(sys_prompt, q)
-                tag = f"\n\n[Model: {model_used}]" if model_used else ""
+                tag = f"\n\n*[Model: {model_used}]*" if model_used else ""
                 messages.append({
                     "role": "assistant",
                     "text": f"{ans}{tag}",
