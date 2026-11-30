@@ -7,10 +7,22 @@ import urllib.parse
 from datetime import datetime, timezone, timedelta
 from html.parser import HTMLParser
 import requests
-from pypdf import PdfReader
-from docx import Document as DocxDocument
-from pptx import Presentation
 from flask import Flask, request, render_template_string, session, redirect, url_for, Response, jsonify
+
+try:
+    from pypdf import PdfReader
+except ImportError:
+    PdfReader = None
+
+try:
+    from docx import Document as DocxDocument
+except ImportError:
+    DocxDocument = None
+
+try:
+    from pptx import Presentation
+except ImportError:
+    Presentation = None
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-secret-key-2026")
@@ -38,6 +50,8 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 18000) -> tup
         return txt[:max_chars], "TXT File"
 
     if ext == ".pdf":
+        if PdfReader is None:
+            return "", "pypdf not installed"
         reader = PdfReader(io.BytesIO(raw))
         parts = []
         for idx, page in enumerate(reader.pages):
@@ -49,6 +63,8 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 18000) -> tup
         return "\n\n".join(parts)[:max_chars], f"{len(reader.pages)} page(s)"
 
     if ext == ".docx":
+        if DocxDocument is None:
+            return "", "python-docx not installed"
         doc = DocxDocument(io.BytesIO(raw))
         parts = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
         for tbl in doc.tables:
@@ -59,6 +75,8 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 18000) -> tup
         return "\n".join(parts)[:max_chars], "DOCX Document"
 
     if ext == ".pptx":
+        if Presentation is None:
+            return "", "python-pptx not installed"
         prs = Presentation(io.BytesIO(raw))
         parts = []
         for s_idx, slide in enumerate(prs.slides, start=1):
@@ -1236,8 +1254,17 @@ def api_image():
 
 @app.route("/", methods=["GET", "POST"])
 def home():
-    messages = session.get("messages", [])
-    recent_titles = session.get("recent_titles", [])
+    try:
+        messages = session.get("messages", [])
+        if not isinstance(messages, list):
+            messages = []
+        recent_titles = session.get("recent_titles", [])
+        if not isinstance(recent_titles, list):
+            recent_titles = []
+    except Exception:
+        session.clear()
+        messages = []
+        recent_titles = []
 
     if request.method == "POST":
         q = (request.form.get("prompt") or "").strip()
@@ -1285,7 +1312,7 @@ def home():
                         "text": f"Error reading **{fname}**: {e}",
                     })
 
-            session["messages"] = messages[-20:]
+            session["messages"] = messages[-10:]
             session["recent_titles"] = recent_titles
 
         elif q:
@@ -1368,7 +1395,7 @@ def home():
                     "text": f"{ans}{sources_md}{tag}",
                 })
 
-            session["messages"] = messages[-20:]
+            session["messages"] = messages[-10:]
             session["recent_titles"] = recent_titles
 
     return render_template_string(TPL, messages=messages, recent_titles=recent_titles)
@@ -1403,6 +1430,12 @@ def export_chat():
         mimetype="text/markdown",
         headers={"Content-Disposition": "attachment;filename=querymind_chat.md"},
     )
+
+
+@app.errorhandler(500)
+def handle_500(err):
+    session.clear()
+    return redirect(url_for("home"))
 
 
 if __name__ == "__main__":
