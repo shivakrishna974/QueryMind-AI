@@ -190,10 +190,8 @@ def search_web(query: str, max_results: int = 5) -> list[dict]:
 
 
 def search_sources_images(query: str, limit: int = 4) -> list[dict]:
-    """Pulls image candidates & links from Wikipedia (Wikimedia Commons), Pinterest, and Web."""
     found: list[dict] = []
 
-    # 1. Wikipedia / Wikimedia Commons images
     try:
         wm = requests.get(
             "https://commons.wikimedia.org/w/api.php",
@@ -230,7 +228,6 @@ def search_sources_images(query: str, limit: int = 4) -> list[dict]:
     except Exception:
         pass
 
-    # 2. Pinterest & Internet results via web search
     pin_hits = search_web(f"site:pinterest.com {query}", max_results=2)
     for h in pin_hits:
         found.append({
@@ -688,7 +685,7 @@ TPL = """<!DOCTYPE html>
   }
   .retry-btn:hover { background: #f1f5f9; }
 
-  /* Pill Input Bar + Plus Popover + File Chip */
+  /* Pill Input Bar + Inside Mic + Plus Popover + File Chip */
   .input-wrap {
     position: relative;
     margin-top: auto;
@@ -766,19 +763,47 @@ TPL = """<!DOCTYPE html>
     flex-shrink: 0;
   }
   .circle-btn:hover { background: #f8fafc; }
-  .pill-input {
+  .pill-box {
     flex: 1;
-    padding: 11px 18px;
+    display: flex;
+    align-items: center;
     border-radius: 999px;
     border: 1px solid #e5e7eb;
     background: #f8fafc;
+    padding: 2px 10px 2px 16px;
+  }
+  .pill-box:focus-within {
+    background: #ffffff;
+    border-color: #93c5fd;
+  }
+  .pill-input {
+    flex: 1;
+    padding: 9px 6px;
+    border: none;
+    background: transparent;
     font-size: 14.5px;
     color: #111827;
     outline: none;
+    min-width: 0;
   }
-  .pill-input:focus {
-    background: #ffffff;
-    border-color: #93c5fd;
+  .inside-mic-btn {
+    width: 32px;
+    height: 32px;
+    border-radius: 50%;
+    border: none;
+    background: transparent;
+    color: #4b5563;
+    font-size: 16px;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    cursor: pointer;
+    flex-shrink: 0;
+  }
+  .inside-mic-btn:hover { background: #eef2ff; color: #1d4ed8; }
+  .inside-mic-btn.listening {
+    background: #fee2e2;
+    color: #dc2626;
   }
   .send-circle {
     width: 40px;
@@ -935,7 +960,10 @@ TPL = """<!DOCTYPE html>
       <form class="input-bar" method="POST" action="/" enctype="multipart/form-data">
         <input id="fileInput" type="file" name="upload_file" accept=".pdf,.docx,.pptx,.txt,.png,.jpg,.jpeg,application/pdf,image/*" style="display:none;" onchange="onFileSelected()">
         <button type="button" class="circle-btn" onclick="togglePlusMenu(event)" title="Tools & Upload">+</button>
-        <input id="promptInput" class="pill-input" type="text" name="prompt" placeholder="Ask QueryMind AI..." autofocus>
+        <div class="pill-box">
+          <input id="promptInput" class="pill-input" type="text" name="prompt" placeholder="Ask QueryMind AI..." autofocus>
+          <button type="button" id="micBtn" class="inside-mic-btn" onclick="toggleVoiceInput()" title="Voice Input">🎙️</button>
+        </div>
         <button type="submit" class="send-circle" title="Send">➤</button>
       </form>
     </div>
@@ -943,6 +971,49 @@ TPL = """<!DOCTYPE html>
 </main>
 
 <script>
+  let recognition = null;
+  let isListening = false;
+
+  function toggleVoiceInput() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const btn = document.getElementById('micBtn');
+    const inp = document.getElementById('promptInput');
+    if (!SpeechRec) {
+      alert('Voice recognition is not supported in this browser. Please use Chrome or Edge.');
+      return;
+    }
+    if (isListening && recognition) {
+      recognition.stop();
+      return;
+    }
+    recognition = new SpeechRec();
+    recognition.lang = 'en-IN';
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+
+    recognition.onstart = () => {
+      isListening = true;
+      btn.classList.add('listening');
+      inp.placeholder = 'Listening... speak now';
+    };
+    recognition.onresult = (event) => {
+      const transcript = event.results[0][0].transcript || '';
+      inp.value = (inp.value ? inp.value + ' ' : '') + transcript;
+      inp.focus();
+    };
+    recognition.onerror = () => {
+      isListening = false;
+      btn.classList.remove('listening');
+      inp.placeholder = 'Ask QueryMind AI...';
+    };
+    recognition.onend = () => {
+      isListening = false;
+      btn.classList.remove('listening');
+      inp.placeholder = 'Ask QueryMind AI...';
+    };
+    recognition.start();
+  }
+
   function toggleSidebar() {
     document.getElementById('sidebar').classList.toggle('open');
     document.getElementById('overlay').classList.toggle('open');
