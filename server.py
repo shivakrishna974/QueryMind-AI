@@ -26,7 +26,7 @@ except ImportError:
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-secret-key-2026")
-app.config["MAX_CONTENT_LENGTH"] = 15 * 1024 * 1024  # 15 MB upload limit
+app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB upload limit
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 POLLINATIONS_API_KEY = os.environ.get(
@@ -36,6 +36,7 @@ HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
+_MODEL_CACHE = {"models": [], "ts": 0.0}
 
 
 def get_current_ist_str() -> str:
@@ -43,7 +44,7 @@ def get_current_ist_str() -> str:
     return now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
 
 
-def extract_document_text(file_storage, ext: str, max_chars: int = 18000) -> tuple[str, str]:
+def extract_document_text(file_storage, ext: str, max_chars: int = 12000) -> tuple[str, str]:
     raw = file_storage.read()
     if ext == ".txt":
         txt = raw.decode("utf-8", errors="replace").strip()
@@ -139,7 +140,7 @@ class _DDGParser(HTMLParser):
             self._cur_snippet.append(data)
 
 
-def search_web(query: str, max_results: int = 5) -> list[dict]:
+def search_web(query: str, max_results: int = 4) -> list[dict]:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -147,21 +148,21 @@ def search_web(query: str, max_results: int = 5) -> list[dict]:
     }
     results: list[dict] = []
 
-    for method in ("post", "get"):
+    for method in ("get", "post"):
         try:
-            if method == "post":
-                resp = requests.post(
-                    "https://html.duckduckgo.com/html/",
-                    data={"q": query, "kl": "in-en"},
-                    headers=headers,
-                    timeout=12,
-                )
-            else:
+            if method == "get":
                 resp = requests.get(
                     "https://html.duckduckgo.com/html/",
                     params={"q": query, "kl": "in-en"},
                     headers=headers,
-                    timeout=12,
+                    timeout=5,
+                )
+            else:
+                resp = requests.post(
+                    "https://html.duckduckgo.com/html/",
+                    data={"q": query, "kl": "in-en"},
+                    headers=headers,
+                    timeout=5,
                 )
             if resp.status_code == 200 and "anomaly-modal" not in resp.text.lower():
                 parser = _DDGParser()
@@ -182,7 +183,7 @@ def search_web(query: str, max_results: int = 5) -> list[dict]:
             "https://api.duckduckgo.com/",
             params={"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"},
             headers={"User-Agent": headers["User-Agent"]},
-            timeout=10,
+            timeout=4,
         )
         if ddg_json.status_code == 200:
             payload = ddg_json.json()
@@ -207,7 +208,7 @@ def search_web(query: str, max_results: int = 5) -> list[dict]:
     return results[:max_results]
 
 
-def search_sources_images(query: str, limit: int = 4) -> list[dict]:
+def search_sources_images(query: str, limit: int = 3) -> list[dict]:
     found: list[dict] = []
 
     try:
@@ -220,12 +221,12 @@ def search_sources_images(query: str, limit: int = 4) -> list[dict]:
                 "gsrnamespace": "6",
                 "gsrlimit": limit,
                 "prop": "imageinfo",
-                "iiprop": "url|extmetadata",
-                "iiurlwidth": 800,
+                "iiprop": "url",
+                "iiurlwidth": 640,
                 "format": "json",
             },
             headers={"User-Agent": "QueryMindAI/1.0"},
-            timeout=10,
+            timeout=4,
         )
         if wm.status_code == 200:
             pages = wm.json().get("query", {}).get("pages", {})
@@ -243,10 +244,12 @@ def search_sources_images(query: str, limit: int = 4) -> list[dict]:
                             "img_url": img_u,
                             "page_url": page_u,
                         })
+                        if len(found) >= limit:
+                            return found
     except Exception:
         pass
 
-    pin_hits = search_web(f"site:pinterest.com {query}", max_results=2)
+    pin_hits = search_web(f"site:pinterest.com {query}", max_results=1)
     for h in pin_hits:
         found.append({
             "source": "Pinterest",
@@ -254,24 +257,20 @@ def search_sources_images(query: str, limit: int = 4) -> list[dict]:
             "img_url": "",
             "page_url": h["url"],
         })
+        if len(found) >= limit:
+            return found
 
-    web_hits = search_web(f"{query} photo image", max_results=2)
+    web_hits = search_web(f"{query} photo", max_results=1)
     for h in web_hits:
         u = h["url"]
-        if any(u.lower().endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp")):
-            found.append({
-                "source": "Internet",
-                "title": h["title"],
-                "img_url": u,
-                "page_url": u,
-            })
-        else:
-            found.append({
-                "source": "Internet",
-                "title": h["title"],
-                "img_url": "",
-                "page_url": u,
-            })
+        found.append({
+            "source": "Internet",
+            "title": h["title"],
+            "img_url": u if u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")) else "",
+            "page_url": u,
+        })
+        if len(found) >= limit:
+            break
 
     return found[:limit]
 
@@ -286,17 +285,17 @@ def _is_rate_limit_image(img_bytes: bytes) -> bool:
 
 
 def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
-    clean_prompt = f"{prompt}, centered subject, high detail, crisp focus"
+    clean_prompt = f"{prompt}, centered subject, crisp focus"
     enc = urllib.parse.quote(clean_prompt)
     key_param = f"&key={urllib.parse.quote(POLLINATIONS_API_KEY)}" if POLLINATIONS_API_KEY else ""
     pollinations_url = (
         f"https://image.pollinations.ai/prompt/{enc}"
-        f"?width=1024&height=768&seed={seed}&model=flux&nologo=true{key_param}"
+        f"?width=768&height=512&seed={seed}&model=flux&nologo=true{key_param}"
     )
 
     for attempt in range(2):
         try:
-            r = requests.get(pollinations_url, timeout=35)
+            r = requests.get(pollinations_url, timeout=16)
             ctype = r.headers.get("Content-Type", "").lower()
             if r.status_code == 200 and ctype.startswith("image/") and not _is_rate_limit_image(r.content):
                 b64 = base64.b64encode(r.content).decode("utf-8")
@@ -304,7 +303,7 @@ def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
         except Exception:
             pass
         if attempt == 0:
-            time.sleep(2.5)
+            time.sleep(1.0)
 
     if HF_TOKEN:
         try:
@@ -315,7 +314,7 @@ def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
                     "Content-Type": "application/json",
                 },
                 json={"inputs": clean_prompt},
-                timeout=45,
+                timeout=20,
             )
             ctype = hf_resp.headers.get("Content-Type", "").lower()
             if hf_resp.status_code == 200 and ctype.startswith("image/") and len(hf_resp.content) > 500:
@@ -324,7 +323,7 @@ def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
         except Exception:
             pass
 
-    return None, "Pollinations free tier rate limit (1 image / ~45s) or server busy."
+    return None, "Image service busy right now — tap Retry AI Image or check Wiki/Pinterest cards above."
 
 
 TPL = """<!DOCTYPE html>
@@ -951,7 +950,7 @@ TPL = """<!DOCTYPE html>
 
             {% if m.img_prompt %}
             <div class="gen-img-box" data-prompt="{{ m.img_prompt }}" data-seed="{{ m.img_seed }}">
-              <div class="img-status">Generating AI image (with auto-retry &amp; fallback)...</div>
+              <div class="img-status">Generating AI image...</div>
             </div>
             {% endif %}
           </div>
@@ -1120,15 +1119,23 @@ TPL = """<!DOCTYPE html>
 
 
 def get_available_models(headers: dict) -> list:
+    now = time.time()
+    if _MODEL_CACHE["models"] and (now - _MODEL_CACHE["ts"]) < 3600:
+        return _MODEL_CACHE["models"]
     try:
-        r = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=15)
+        r = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=5)
         if r.status_code == 200:
             items = r.json().get("data", [])
-            ids = [m.get("id") for m in items if m.get("id")]
-            return [
-                mid for mid in ids
-                if not any(skip in mid.lower() for skip in ["whisper", "guard", "tts", "playai", "embed", "allam"])
+            ids = [
+                m.get("id")
+                for m in items
+                if m.get("id")
+                and not any(skip in m.get("id").lower() for skip in ["whisper", "guard", "tts", "playai", "embed", "allam"])
             ]
+            if ids:
+                _MODEL_CACHE["models"] = ids
+                _MODEL_CACHE["ts"] = now
+                return ids
     except Exception:
         pass
     return []
@@ -1149,13 +1156,12 @@ def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
         "openai/gpt-oss-120b",
         "openai/gpt-oss-20b",
     ]
-    available = get_available_models(headers)
-    for m in available:
+    for m in get_available_models(headers):
         if m not in candidates:
             candidates.append(m)
 
     last_err = ""
-    for model_name in candidates[:6]:
+    for model_name in candidates[:4]:
         try:
             r = requests.post(
                 "https://api.groq.com/openai/v1/chat/completions",
@@ -1168,13 +1174,13 @@ def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
                     ],
                     "temperature": 0.4,
                 },
-                timeout=30,
+                timeout=18,
             )
             if r.status_code == 200:
                 data = r.json()
                 reply = data["choices"][0]["message"]["content"].strip()
                 return reply, model_name
-            last_err = f"({model_name} -> {r.status_code}): {r.text[:200]}"
+            last_err = f"({model_name} -> {r.status_code}): {r.text[:160]}"
             if r.status_code not in (400, 404):
                 return f"Groq API Error {last_err}", ""
         except Exception as e:
@@ -1221,7 +1227,7 @@ def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: st
                     ],
                     "temperature": 0.4,
                 },
-                timeout=35,
+                timeout=20,
             )
             if r.status_code == 200:
                 reply = r.json()["choices"][0]["message"]["content"].strip()
@@ -1312,7 +1318,7 @@ def home():
                         "text": f"Error reading **{fname}**: {e}",
                     })
 
-            session["messages"] = messages[-10:]
+            session["messages"] = messages[-6:]
             session["recent_titles"] = recent_titles
 
         elif q:
@@ -1354,7 +1360,7 @@ def home():
                 if not model_used:
                     enhanced_prompt = q
                 seed = random.randint(1, 999999)
-                ref_items = search_sources_images(q, limit=4)
+                ref_items = search_sources_images(q, limit=3)
                 messages.append({
                     "role": "assistant",
                     "text": f"**Wikipedia / Pinterest / Internet Results + AI Visual Prompt:** {enhanced_prompt}",
@@ -1364,7 +1370,7 @@ def home():
                 })
             else:
                 ist_now = get_current_ist_str()
-                web_hits = search_web(q, max_results=5)
+                web_hits = search_web(q, max_results=4)
                 if web_hits:
                     context_lines = []
                     source_links = []
@@ -1395,7 +1401,7 @@ def home():
                     "text": f"{ans}{sources_md}{tag}",
                 })
 
-            session["messages"] = messages[-10:]
+            session["messages"] = messages[-6:]
             session["recent_titles"] = recent_titles
 
     return render_template_string(TPL, messages=messages, recent_titles=recent_titles)
