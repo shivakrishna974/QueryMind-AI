@@ -1,4 +1,13 @@
-﻿flask
+﻿streamlit
+uvicorn
+langchain
+langchain-groq
+langchain-google-genai
+python-dotenv
+sqlalchemy
+flask
 requests
 gunicorn
 pypdf
+python-docx
+python-pptx
