@@ -2,6 +2,7 @@ import os
 import random
 import urllib.parse
 from datetime import datetime, timezone, timedelta
+from html.parser import HTMLParser
 import requests
 from flask import Flask, request, render_template_string, session, redirect, url_for, Response
 
@@ -19,6 +20,77 @@ IST = timezone(timedelta(hours=5, minutes=30))
 def get_current_ist_str() -> str:
     now_ist = datetime.now(IST)
     return now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
+
+
+class _DDGParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.results = []
+        self._in_title = False
+        self._in_snippet = False
+        self._cur_title = []
+        self._cur_href = ""
+        self._cur_snippet = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        cls = attr_map.get("class", "")
+        if tag == "a" and ("result__a" in cls or "result-link" in cls):
+            self._in_title = True
+            self._cur_title = []
+            self._cur_href = attr_map.get("href", "")
+        elif tag in ("a", "div", "span") and ("result__snippet" in cls or "result-snippet" in cls):
+            self._in_snippet = True
+            self._cur_snippet = []
+
+    def handle_endtag(self, tag):
+        if self._in_title and tag == "a":
+            self._in_title = False
+            title_txt = "".join(self._cur_title).strip()
+            href = self._cur_href.strip()
+            if "uddg=" in href:
+                q_part = href.split("uddg=", 1)[1].split("&", 1)[0]
+                href = urllib.parse.unquote(q_part)
+            if title_txt and href.startswith("http"):
+                self.results.append({"title": title_txt, "url": href, "snippet": ""})
+        elif self._in_snippet and tag in ("a", "div", "span"):
+            self._in_snippet = False
+            snip_txt = " ".join("".join(self._cur_snippet).split()).strip()
+            if snip_txt and self.results and not self.results[-1]["snippet"]:
+                self.results[-1]["snippet"] = snip_txt
+
+    def handle_data(self, data):
+        if self._in_title:
+            self._cur_title.append(data)
+        elif self._in_snippet:
+            self._cur_snippet.append(data)
+
+
+def search_web(query: str, max_results: int = 5) -> list[dict]:
+    try:
+        resp = requests.post(
+            "https://html.duckduckgo.com/html/",
+            data={"q": query},
+            headers={
+                "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36",
+                "Accept-Language": "en-US,en;q=0.9",
+            },
+            timeout=12,
+        )
+        if resp.status_code != 200:
+            return []
+        parser = _DDGParser()
+        parser.feed(resp.text)
+        cleaned = []
+        for item in parser.results:
+            if "duckduckgo.com" in item["url"]:
+                continue
+            cleaned.append(item)
+            if len(cleaned) >= max_results:
+                break
+        return cleaned
+    except Exception:
+        return []
 
 
 TPL = """<!DOCTYPE html>
@@ -470,7 +542,7 @@ TPL = """<!DOCTYPE html>
   <div class="container">
     <div class="hero-banner">
       <div class="hero-title">🧠 QueryMind AI</div>
-      <div class="hero-sub">Groq LLM Chat • HD Image Generation • Text &amp; Visual Assistant</div>
+      <div class="hero-sub">Groq LLM Chat • Live Web Search • HD Image Generation</div>
     </div>
 
     <div class="divider"></div>
@@ -479,7 +551,7 @@ TPL = """<!DOCTYPE html>
       {% if not messages %}
       <div class="msg-row">
         <div class="bot-icon">🧠</div>
-        <div class="bubble md-body">Hi! This is <strong>QueryMind AI</strong>. Ask me anything, request code, check current time, or describe an image to generate.</div>
+        <div class="bubble md-body">Hi! This is <strong>QueryMind AI</strong>. Ask anything — answers pull live information from the web automatically, or ask me to generate an image.</div>
       </div>
       {% endif %}
 
@@ -584,7 +656,7 @@ def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
                         {"role": "system", "content": system_msg},
                         {"role": "user", "content": user_msg},
                     ],
-                    "temperature": 0.6,
+                    "temperature": 0.4,
                 },
                 timeout=30,
             )
@@ -624,7 +696,7 @@ def home():
                 ist_now = get_current_ist_str()
                 messages.append({
                     "role": "assistant",
-                    "text": f"Current Date & Time (IST): **{ist_now}**\n\n[Source: Server Clock IST]",
+                    "text": f"Current Date & Time (IST): **{ist_now}**\n\n",
                 })
             elif is_img:
                 sys_prompt = (
@@ -654,17 +726,35 @@ def home():
                 })
             else:
                 ist_now = get_current_ist_str()
+                web_hits = search_web(q, max_results=5)
+                if web_hits:
+                    context_lines = []
+                    source_links = []
+                    for i, h in enumerate(web_hits, start=1):
+                        context_lines.append(
+                            f"[{i}] {h['title']}\nURL: {h['url']}\nSnippet: {h['snippet']}"
+                        )
+                        source_links.append(f"[{h['title']}]({h['url']})")
+                    web_context = "\n\n".join(context_lines)
+                    sources_md = "\n\n**Sources:** " + " • ".join(source_links[:3])
+                else:
+                    web_context = "No live web snippets returned."
+                    sources_md = ""
+
                 sys_prompt = (
-                    f"You are QueryMind AI, a helpful, clear, and concise assistant. "
+                    f"You are QueryMind AI, a helpful assistant grounded in web search results. "
                     f"Current date and time in India (IST) is {ist_now}. "
+                    "Use the provided Web Search Results as your primary factual source so answers reflect up-to-date information from the web. "
+                    "If web results don't cover part of the question, state clearly what is not in the results rather than guessing. "
                     "Respond in English unless the user explicitly asks in another language. "
-                    "Use clean Markdown formatting and fenced code blocks (```language) whenever providing code."
+                    "Use clean Markdown formatting and fenced code blocks (```language) whenever providing code.\n\n"
+                    f"Web Search Results:\n{web_context}"
                 )
                 ans, model_used = call_groq(sys_prompt, q)
-                tag = f"\n\n*[Model: {model_used}]*" if model_used else ""
+                tag = f"\n\n*[Model: {model_used} • Web Search]*" if model_used else ""
                 messages.append({
                     "role": "assistant",
-                    "text": f"{ans}{tag}",
+                    "text": f"{ans}{sources_md}{tag}",
                 })
 
             session["messages"] = messages[-20:]
