@@ -115,6 +115,38 @@ TPL = """<!DOCTYPE html>
     color: #1e293b;
     font-weight: 600;
   }
+  .recent-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 6px;
+    padding: 7px 12px;
+    border-radius: 999px;
+    font-size: 13.5px;
+    color: #374151;
+    margin-bottom: 6px;
+  }
+  .recent-row:hover { background: #f1f5f9; }
+  .recent-title {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    flex: 1;
+  }
+  .del-btn {
+    background: none;
+    border: none;
+    color: #9ca3af;
+    font-size: 13px;
+    cursor: pointer;
+    padding: 2px 6px;
+    border-radius: 999px;
+    line-height: 1;
+  }
+  .del-btn:hover {
+    background: #fee2e2;
+    color: #dc2626;
+  }
   .sidebar-bottom {
     border-top: 1px solid #e5e7eb;
     padding-top: 14px;
@@ -405,9 +437,14 @@ TPL = """<!DOCTYPE html>
     <a href="/new" class="new-chat-btn">📝 New chat</a>
 
     <div class="section-lbl">Recent</div>
-    <a href="/" class="recent-item active">New Chat</a>
+    <a href="/new" class="recent-item active">New Chat</a>
     {% for item in recent_titles %}
-    <div class="recent-item">{{ item }}</div>
+    <div class="recent-row">
+      <span class="recent-title">{{ item }}</span>
+      <form method="POST" action="/delete/{{ loop.index0 }}" style="display:inline;">
+        <button type="submit" class="del-btn" title="Delete chat">✕</button>
+      </form>
+    </div>
     {% endfor %}
   </div>
 
@@ -639,6 +676,17 @@ def home():
 @app.route("/new")
 def new_chat():
     session["messages"] = []
+    return redirect(url_for("home"))
+
+
+@app.route("/delete/<int:idx>", methods=["POST"])
+def delete_chat(idx: int):
+    recent_titles = session.get("recent_titles", [])
+    if 0 <= idx < len(recent_titles):
+        recent_titles.pop(idx)
+        session["recent_titles"] = recent_titles
+        if not recent_titles:
+            session["messages"] = []
     return redirect(url_for("home"))
 
 
