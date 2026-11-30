@@ -1,10 +1,12 @@
+import base64
 import os
 import random
+import time
 import urllib.parse
 from datetime import datetime, timezone, timedelta
 from html.parser import HTMLParser
 import requests
-from flask import Flask, request, render_template_string, session, redirect, url_for, Response
+from flask import Flask, request, render_template_string, session, redirect, url_for, Response, jsonify
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-secret-key-2026")
@@ -13,6 +15,7 @@ GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 POLLINATIONS_API_KEY = os.environ.get(
     "POLLINATIONS_API_KEY", "sk_LtbEBcuxcVZZlQcQJgLRIcibEBatMbBJ"
 ).strip()
+HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 
@@ -91,6 +94,59 @@ def search_web(query: str, max_results: int = 5) -> list[dict]:
         return cleaned
     except Exception:
         return []
+
+
+def _is_rate_limit_image(img_bytes: bytes) -> bool:
+    if not img_bytes or len(img_bytes) < 500:
+        return True
+    head = img_bytes[:400].lower()
+    if b"<svg" in head or b"free limit reached" in head or b"busy right now" in head or b"pollinations" in head and b"limit" in head:
+        return True
+    return False
+
+
+def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
+    clean_prompt = f"{prompt}, centered subject, high detail, crisp focus"
+    enc = urllib.parse.quote(clean_prompt)
+    key_param = f"&key={urllib.parse.quote(POLLINATIONS_API_KEY)}" if POLLINATIONS_API_KEY else ""
+    pollinations_url = (
+        f"https://image.pollinations.ai/prompt/{enc}"
+        f"?width=1024&height=768&seed={seed}&model=flux&nologo=true{key_param}"
+    )
+
+    # 1. Pollinations with retry
+    for attempt in range(2):
+        try:
+            r = requests.get(pollinations_url, timeout=35)
+            ctype = r.headers.get("Content-Type", "").lower()
+            if r.status_code == 200 and ctype.startswith("image/") and not _is_rate_limit_image(r.content):
+                b64 = base64.b64encode(r.content).decode("utf-8")
+                return f"data:{ctype};base64,{b64}", "Pollinations Flux"
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(2.5)
+
+    # 2. Hugging Face Inference fallback (when HF_TOKEN is configured)
+    if HF_TOKEN:
+        try:
+            hf_resp = requests.post(
+                "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell",
+                headers={
+                    "Authorization": f"Bearer {HF_TOKEN}",
+                    "Content-Type": "application/json",
+                },
+                json={"inputs": clean_prompt},
+                timeout=45,
+            )
+            ctype = hf_resp.headers.get("Content-Type", "").lower()
+            if hf_resp.status_code == 200 and ctype.startswith("image/") and len(hf_resp.content) > 500:
+                b64 = base64.b64encode(hf_resp.content).decode("utf-8")
+                return f"data:{ctype};base64,{b64}", "Hugging Face FLUX.1-schnell"
+        except Exception:
+            pass
+
+    return None, "Pollinations free tier rate limit (1 image / ~45s) or server busy."
 
 
 TPL = """<!DOCTYPE html>
@@ -400,7 +456,7 @@ TPL = """<!DOCTYPE html>
     background: #f8fafc;
     border: 1px solid #e5e7eb;
     border-radius: 14px;
-    padding: 10px;
+    padding: 12px;
     max-width: 480px;
   }
   .gen-img-box img {
@@ -408,14 +464,23 @@ TPL = """<!DOCTYPE html>
     border-radius: 10px;
     display: block;
   }
-  .img-link {
-    display: inline-block;
-    margin-top: 8px;
+  .img-status {
     font-size: 12.5px;
-    color: #2563eb;
-    text-decoration: none;
+    color: #4b5563;
+    margin-top: 6px;
   }
-  .img-link:hover { text-decoration: underline; }
+  .retry-btn {
+    margin-top: 8px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #1e293b;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .retry-btn:hover { background: #f1f5f9; }
 
   /* Pill Input Bar */
   .input-bar {
@@ -565,10 +630,9 @@ TPL = """<!DOCTYPE html>
           <div class="bot-icon">🧠</div>
           <div class="bubble">
             <div class="md-body raw-md">{{ m.text }}</div>
-            {% if m.img_url %}
-            <div class="gen-img-box">
-              <img src="{{ m.img_url }}" alt="Generated Visual" loading="lazy">
-              <a class="img-link" href="{{ m.img_url }}" target="_blank" rel="noopener noreferrer">Open Full Image ↗</a>
+            {% if m.img_prompt %}
+            <div class="gen-img-box" data-prompt="{{ m.img_prompt }}" data-seed="{{ m.img_seed }}">
+              <div class="img-status">Generating image (with auto-retry &amp; fallback)...</div>
             </div>
             {% endif %}
           </div>
@@ -595,12 +659,42 @@ TPL = """<!DOCTYPE html>
     inp.value = 'Good night image with glowing moon and stars';
     inp.focus();
   }
+  async function loadGeneratedBox(box) {
+    const prompt = box.getAttribute('data-prompt');
+    const seed = box.getAttribute('data-seed') || String(Math.floor(Math.random() * 999999));
+    box.innerHTML = '<div class="img-status">⏳ Generating visual...</div>';
+    try {
+      const res = await fetch('/api/image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt, seed })
+      });
+      const data = await res.json();
+      if (data.ok && data.image_data_url) {
+        box.innerHTML = `
+          <img src="${data.image_data_url}" alt="Generated Visual">
+          <div class="img-status">Generated via ${data.provider}</div>
+        `;
+      } else {
+        box.innerHTML = `
+          <div class="img-status">⚠️ ${data.reason || 'Image service busy right now.'}</div>
+          <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry Image</button>
+        `;
+      }
+    } catch (err) {
+      box.innerHTML = `
+        <div class="img-status">⚠️ Network error while loading image.</div>
+        <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry Image</button>
+      `;
+    }
+  }
   document.addEventListener('DOMContentLoaded', () => {
     if (window.marked) {
       document.querySelectorAll('.raw-md').forEach(el => {
         el.innerHTML = marked.parse(el.textContent);
       });
     }
+    document.querySelectorAll('.gen-img-box').forEach(box => loadGeneratedBox(box));
     const feed = document.getElementById('chatFeed');
     if (feed) feed.scrollTop = feed.scrollHeight;
   });
@@ -673,6 +767,23 @@ def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
     return f"Groq Request Failed {last_err}", ""
 
 
+@app.route("/api/image", methods=["POST"])
+def api_image():
+    payload = request.get_json(silent=True) or {}
+    prompt = (payload.get("prompt") or "").strip()
+    if not prompt:
+        return jsonify({"ok": False, "reason": "Missing image prompt."}), 400
+    try:
+        seed = int(payload.get("seed") or random.randint(1, 999999))
+    except Exception:
+        seed = random.randint(1, 999999)
+
+    data_url, info = fetch_image_with_fallback(prompt, seed)
+    if data_url:
+        return jsonify({"ok": True, "image_data_url": data_url, "provider": info})
+    return jsonify({"ok": False, "reason": info})
+
+
 @app.route("/", methods=["GET", "POST"])
 def home():
     messages = session.get("messages", [])
@@ -696,7 +807,7 @@ def home():
                 ist_now = get_current_ist_str()
                 messages.append({
                     "role": "assistant",
-                    "text": f"Current Date & Time (IST): **{ist_now}**\n\n",
+                    "text": f"Current Date & Time (IST): **{ist_now}**",
                 })
             elif is_img:
                 sys_prompt = (
@@ -707,22 +818,12 @@ def home():
                 enhanced_prompt, model_used = call_groq(sys_prompt, q)
                 if not model_used:
                     enhanced_prompt = q
-                clean_prompt = f"{enhanced_prompt}, centered subject, high detail, crisp focus"
-                enc = urllib.parse.quote(clean_prompt)
                 seed = random.randint(1, 999999)
-                key_param = (
-                    f"&key={urllib.parse.quote(POLLINATIONS_API_KEY)}"
-                    if POLLINATIONS_API_KEY
-                    else ""
-                )
-                img_url = (
-                    f"https://image.pollinations.ai/prompt/{enc}"
-                    f"?width=1024&height=768&seed={seed}&model=flux&nologo=true{key_param}"
-                )
                 messages.append({
                     "role": "assistant",
                     "text": f"**Visual Prompt:** {enhanced_prompt}",
-                    "img_url": img_url,
+                    "img_prompt": enhanced_prompt,
+                    "img_seed": seed,
                 })
             else:
                 ist_now = get_current_ist_str()
