@@ -854,18 +854,16 @@ TPL = """<!DOCTYPE html>
           <img src="${data.image_data_url}" alt="Generated Visual">
           <div class="img-status">Generated via ${data.provider}</div>
         `;
-      } else {
-        box.innerHTML = `
-          <div class="img-status">⚠️ ${data.reason || 'AI image service busy right now.'}</div>
-          <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
-        `;
+        return;
       }
-    } catch (err) {
-      box.innerHTML = `
-        <div class="img-status">⚠️ Network error while loading image.</div>
-        <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
-      `;
-    }
+    } catch (err) {}
+
+    const directUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=768&height=512&seed=${seed}&model=flux&nologo=true`;
+    box.innerHTML = `
+      <img src="${directUrl}" alt="Generated Visual" onload="this.nextElementSibling.textContent='Loaded via direct stream'" onerror="this.style.display='none'; this.nextElementSibling.textContent='⚠️ Image service busy right now — tap Retry AI Image.';">
+      <div class="img-status">⏳ Trying direct stream...</div>
+      <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
+    `;
   }
   document.addEventListener('DOMContentLoaded', () => {
     if (window.marked) {
