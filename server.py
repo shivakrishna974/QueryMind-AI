@@ -2,13 +2,18 @@ import base64
 import io
 import json
 import os
-import random
 import re
 import time
 import urllib.parse
-from datetime import datetime, timezone, timedelta
+import urllib.request
+from datetime import datetime, timedelta, timezone
+from flask import Flask, Response, jsonify, redirect, render_template_string, request, session
 import requests
-from flask import Flask, request, render_template_string, session, redirect, url_for, Response
+
+try:
+    from ddgs import DDGS
+except ImportError:
+    DDGS = None
 
 try:
     from pypdf import PdfReader
@@ -33,31 +38,406 @@ GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
-_MODEL_CACHE = {"models": [], "ts": 0.0}
+_MODEL_CACHE = {"value": None, "expires_at": 0.0}
+_VISION_MODEL_CACHE = {"value": None, "expires_at": 0.0}
+_CACHE_TTL_SECONDS = 900.0
 
-UNUSUAL_KEYWORDS = {
-    "sunglasses", "glasses", "eyewear", "spectacles", "lottery", "casino", "betting",
-    "logo", "brand", "emblem", "badge", "icon", "vector", "clipart", "illustration",
-    "cartoon", "anime", "meme", "funny", "screenshot", "diagram", "chart", "graph",
-    "map", "poster", "flyer", "banner", "template", "mockup", "product", "shop",
-    "store", "amazon", "flipkart", "ebay", "walmart", "car", "cars", "bike", "motorcycle",
-    "opel", "skoda", "jaguar", "honda", "toyota", "bmw", "audi", "mercedes", "ford",
-    "trademark", "symbol", "font", "typography", "qr", "barcode", "passport", "invoice",
-    "page", "pages", "book", "books", "text", "scan", "scanned", "manuscript", "document",
-    "paper", "cover", "wood", "wooden", "texture", "wall", "abstract", "blur", "blank"
-}
+BLOCKED_IMG_WORDS = [
+    "waheguru", "onkar", "punjabi", "gurpurab", "sikh", "golden-temple",
+    "guardian", "season", "poster", "angel", "clipart", "vector",
+    "pngtree", "vecteezy", "dreamstime", "istockphoto", "shutterstock",
+    "depositphotos", "alamy", "123rf", "freepik", "logo", "lottery", "sunglasses"
+]
+
+
+def get_ist_now() -> datetime:
+    return datetime.now(IST)
 
 
 def get_current_ist_str() -> str:
-    now_ist = datetime.now(IST)
-    return now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
+    return get_ist_now().strftime("%A, %B %d, %Y at %I:%M %p IST")
+
+
+def get_active_model() -> str:
+    now = time.monotonic()
+    if _MODEL_CACHE["value"] and now < _MODEL_CACHE["expires_at"]:
+        return _MODEL_CACHE["value"]
+
+    if not GROQ_API_KEY:
+        return "llama-3.3-70b-versatile"
+
+    try:
+        r = requests.get(
+            "https://api.groq.com/openai/v1/models",
+            headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+            timeout=5,
+        )
+        if r.status_code == 200:
+            available = [m.get("id") for m in (r.json().get("data") or []) if m.get("id")]
+            preferred = [
+                "llama-3.3-70b-versatile",
+                "openai/gpt-oss-20b",
+                "qwen/qwen3-32b",
+                "openai/gpt-oss-120b",
+                "llama-3.1-8b-instant",
+            ]
+            for model in preferred:
+                if model in available:
+                    _MODEL_CACHE["value"] = model
+                    _MODEL_CACHE["expires_at"] = now + _CACHE_TTL_SECONDS
+                    return model
+            for m in available:
+                ml = m.lower()
+                if any(fam in ml for fam in ["gpt-oss", "llama", "qwen", "gemma"]) and not any(
+                    bad in ml for bad in ["guard", "whisper", "tts", "orpheus", "vision", "canopylabs", "safeguard"]
+                ):
+                    _MODEL_CACHE["value"] = m
+                    _MODEL_CACHE["expires_at"] = now + _CACHE_TTL_SECONDS
+                    return m
+    except Exception:
+        pass
+
+    selected = "llama-3.3-70b-versatile"
+    _MODEL_CACHE["value"] = selected
+    _MODEL_CACHE["expires_at"] = now + 120.0
+    return selected
+
+
+def call_groq_safe(
+    prompt: str,
+    json_mode: bool = False,
+    temperature: float = 0.2,
+    preferred_models: list[str] | None = None,
+    max_tokens: int | None = None,
+) -> tuple[str, str]:
+    """Call Groq safely with JSON fallback and automatic model fallback"""
+    if not GROQ_API_KEY:
+        return "GROQ_API_KEY is not set in environment variables.", ""
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    models_to_try = preferred_models or [
+        get_active_model(),
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "openai/gpt-oss-20b",
+        "openai/gpt-oss-120b",
+    ]
+    last_err = ""
+
+    for model in dict.fromkeys(models_to_try):
+        try:
+            payload = {
+                "model": model,
+                "messages": [{"role": "user", "content": prompt}],
+                "temperature": temperature,
+            }
+            if max_tokens is not None:
+                payload["max_tokens"] = max_tokens
+            if json_mode:
+                payload["response_format"] = {"type": "json_object"}
+            if "qwen" in model.lower():
+                payload["reasoning_effort"] = "none"
+
+            resp = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json=payload,
+                timeout=18,
+            )
+            if resp.status_code == 200:
+                data = resp.json()
+                content = ((data.get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
+                if json_mode and not content:
+                    continue
+                return content, model
+            last_err = f"({model} -> {resp.status_code}): {resp.text[:160]}"
+            if resp.status_code not in (400, 404, 429):
+                return f"Groq API Error {last_err}", ""
+        except Exception as e:
+            last_err = f"({model}): {e}"
+
+    return f"Groq Request Failed {last_err}", ""
+
+
+def _is_valid_image_url(url: str, title: str = "", blocked_words: list[str] | None = None) -> bool:
+    if not url or not url.startswith(("http://", "https://")):
+        return False
+    u_low = url.lower()
+    t_low = (title or "").lower()
+
+    if blocked_words and any(bw in u_low or bw in t_low for bw in blocked_words):
+        return False
+
+    bad_exts = (".svg", ".gif", ".php", ".asp", ".aspx", ".html", ".htm")
+    path_only = u_low.split("?", 1)[0]
+    if path_only.endswith(bad_exts):
+        return False
+
+    return True
+
+
+def _extract_core_subject(query: str) -> str:
+    q_low = (query or "").strip().lower()
+    cleaned = re.sub(
+        r"\b(images?|photos?|wallpapers?|pictures?|pics?|with|name|on|photo|please|show|me|find|get)\b",
+        " ",
+        q_low,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    return cleaned or (query or "").strip()
+
+
+def _build_image_queries(query: str) -> list[str]:
+    base_q = (query or "").strip()
+    core = _extract_core_subject(base_q)
+    queries = []
+    if core:
+        queries.append(f"{core} nature landscape")
+        queries.append(f"{core} photograph")
+    if base_q and base_q.lower() not in [q.lower() for q in queries]:
+        queries.append(base_q)
+    return list(dict.fromkeys([q for q in queries if q]))
+
+
+def _get_wiki_topics_for_query(query: str) -> list[str]:
+    base_q = (query or "").strip()
+    core = _extract_core_subject(base_q)
+    topics = [core, base_q]
+    return list(dict.fromkeys([t for t in topics if t]))
+
+
+def fetch_wikipedia_images(topics: list[str], limit: int = 4) -> list[str]:
+    """Fetch official images directly from Wikipedia REST/Action APIs"""
+    found = []
+    for topic in topics:
+        if not topic or not topic.strip():
+            continue
+        try:
+            search_q = urllib.parse.quote(topic.strip())
+            search_url = f"https://en.wikipedia.org/w/api.php?action=opensearch&search={search_q}&limit=4&namespace=0&format=json"
+            req = urllib.request.Request(search_url, headers={"User-Agent": "QueryMindAI/1.0"})
+            with urllib.request.urlopen(req, timeout=2.5) as resp:
+                search_data = json.loads(resp.read().decode())
+                titles = search_data[1] if len(search_data) > 1 and search_data[1] else [topic.strip()]
+
+            for title in titles:
+                encoded = urllib.parse.quote(title.replace(" ", "_"))
+                url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}"
+                req2 = urllib.request.Request(url, headers={"User-Agent": "QueryMindAI/1.0"})
+                with urllib.request.urlopen(req2, timeout=2.5) as resp2:
+                    data = json.loads(resp2.read().decode())
+                    img = (data.get("originalimage") or {}).get("source") or (data.get("thumbnail") or {}).get("source")
+                    if img and _is_valid_image_url(img, title, BLOCKED_IMG_WORDS) and img not in found:
+                        found.append(img)
+                if len(found) >= limit:
+                    return found[:limit]
+        except Exception:
+            continue
+    return found[:limit]
+
+
+def fetch_wikipedia_summary(topic: str) -> tuple[str, list]:
+    """Fetch both text summary and official image from Wikipedia API"""
+    if not topic:
+        return "", []
+    try:
+        search_q = urllib.parse.quote(topic.strip())
+        search_url = f"https://en.wikipedia.org/w/api.php?action=opensearch&search={search_q}&limit=1&namespace=0&format=json"
+        req = urllib.request.Request(search_url, headers={"User-Agent": "QueryMindAI/1.0"})
+        with urllib.request.urlopen(req, timeout=2.2) as resp:
+            search_data = json.loads(resp.read().decode())
+            best_title = search_data[1][0] if search_data[1] else topic.strip()
+
+        encoded = urllib.parse.quote(best_title.replace(" ", "_"))
+        url = f"https://en.wikipedia.org/api/rest_v1/page/summary/{encoded}"
+        req2 = urllib.request.Request(url, headers={"User-Agent": "QueryMindAI/1.0"})
+        with urllib.request.urlopen(req2, timeout=2.2) as resp2:
+            data = json.loads(resp2.read().decode())
+            extract = data.get("extract", "")
+            img = (data.get("originalimage") or {}).get("source") or (data.get("thumbnail") or {}).get("source")
+            imgs = [img] if (img and _is_valid_image_url(img, best_title, BLOCKED_IMG_WORDS)) else []
+            return extract, imgs
+    except Exception:
+        return "", []
+
+
+def _overlay_greeting_on_image(url: str, banner_text: str) -> str:
+    """Download an image and render a clean banner automatically using Pillow when requested"""
+    if not banner_text or not url or url.startswith("data:"):
+        return url
+    try:
+        from PIL import Image, ImageDraw, ImageFont
+
+        req = urllib.request.Request(url, headers={"User-Agent": "QueryMindAI/1.0"})
+        with urllib.request.urlopen(req, timeout=5) as resp:
+            raw = resp.read()
+
+        img = Image.open(io.BytesIO(raw)).convert("RGBA")
+        if max(img.size) > 720:
+            img.thumbnail((720, 720), Image.Resampling.LANCZOS)
+
+        w, h = img.size
+        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+        draw = ImageDraw.Draw(overlay)
+
+        font_size = max(18, min(w // 12, 42))
+        font = None
+        for fname in ("arialbd.ttf", "DejaVuSans-Bold.ttf", "arial.ttf"):
+            try:
+                font = ImageFont.truetype(fname, font_size)
+                break
+            except Exception:
+                continue
+        if font is None:
+            font = ImageFont.load_default()
+
+        bbox = draw.textbbox((0, 0), banner_text, font=font)
+        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
+        pad_x, pad_y = max(14, w // 36), max(8, h // 55)
+        box_w = min(w - 16, tw + pad_x * 2)
+        box_h = th + pad_y * 2
+        box_x = max(8, (w - box_w) // 2)
+        box_y = max(10, h - box_h - max(12, h // 22))
+
+        draw.rounded_rectangle(
+            [box_x, box_y, box_x + box_w, box_y + box_h],
+            radius=14,
+            fill=(15, 23, 42, 195),
+            outline=(255, 223, 0, 235),
+            width=2,
+        )
+        tx = box_x + (box_w - tw) // 2 - bbox[0]
+        ty = box_y + (box_h - th) // 2 - bbox[1]
+        draw.text((tx + 2, ty + 2), banner_text, fill=(0, 0, 0, 220), font=font)
+        draw.text((tx, ty), banner_text, fill=(255, 235, 130, 255), font=font)
+
+        composed = Image.alpha_composite(img, overlay).convert("RGB")
+        buf = io.BytesIO()
+        composed.save(buf, format="JPEG", quality=85)
+        b64_str = base64.b64encode(buf.getvalue()).decode("utf-8")
+        return f"data:image/jpeg;base64,{b64_str}"
+    except Exception:
+        return url
+
+
+def _apply_auto_image_banners(query: str, urls: list[str]) -> list[str]:
+    q_low = (query or "").strip().lower()
+    if "with " in q_low and " on photo" in q_low:
+        m = re.search(r"\bwith\s+(.+?)\s+on\s+photo", q_low)
+        if m:
+            label = m.group(1).strip().title()
+            if label and urls:
+                return [_overlay_greeting_on_image(u, label) for u in urls]
+    return urls
+
+
+def search_internet(query: str, wiki_topic: str = "", limit: int = 6) -> dict:
+    """Fetch live web snippets, sports scores/news, and images directly from DDGS & Wikipedia"""
+    web_results = []
+    image_urls = []
+    q_low = (query or "").lower()
+    is_pure_image_req = any(
+        k in q_low
+        for k in ["image", "images", "photo", "photos", "wallpaper", "wallpapers", "picture", "pictures", "pic"]
+    )
+    is_sports_req = any(
+        k in q_low
+        for k in ["cricket", "score", "scores", "match", "ipl", "t20", "odi", "test", "world cup", "vs", "football"]
+    )
+
+    if DDGS is not None:
+        try:
+            with DDGS() as ddgs:
+                if not is_pure_image_req:
+                    search_q = f"{query} live score result" if is_sports_req and "score" not in q_low else query
+                    limit_txt = 5 if is_sports_req else 3
+                    for r in ddgs.text(search_q, region="in-en", max_results=limit_txt):
+                        web_results.append(f"{r.get('title', '')}: {r.get('body', '')}")
+
+                    if is_sports_req:
+                        try:
+                            for n in ddgs.news(query, region="in-en", max_results=3):
+                                web_results.append(f"[News] {n.get('title', '')}: {n.get('body', '')}")
+                        except Exception:
+                            pass
+
+                if is_pure_image_req or "image" in q_low or "photo" in q_low:
+                    for sq in _build_image_queries(query):
+                        for img in ddgs.images(sq, region="in-en", safesearch="on", max_results=16):
+                            url = (img.get("image") or "").strip()
+                            title = img.get("title") or ""
+                            if _is_valid_image_url(url, title, BLOCKED_IMG_WORDS) and url not in image_urls:
+                                image_urls.append(url)
+                            if len(image_urls) >= limit:
+                                break
+                        if len(image_urls) >= limit:
+                            break
+        except Exception as e:
+            print(f"DDGS warning: {e}")
+
+    if (is_pure_image_req or "image" in q_low or "photo" in q_low) and len(image_urls) < limit:
+        wiki_topics = ([wiki_topic] if wiki_topic else []) + _get_wiki_topics_for_query(query)
+        wiki_imgs = fetch_wikipedia_images(wiki_topics, limit=limit)
+        for w_img in wiki_imgs:
+            if w_img not in image_urls:
+                image_urls.append(w_img)
+            if len(image_urls) >= limit:
+                break
+
+    if not is_pure_image_req and not is_sports_req and not web_results:
+        wiki_text, wiki_imgs = fetch_wikipedia_summary(wiki_topic or query)
+        if wiki_text:
+            web_results.append(f"Wikipedia Summary: {wiki_text}")
+        if wiki_imgs:
+            image_urls = wiki_imgs
+
+    final_images = _apply_auto_image_banners(query, image_urls[:limit])
+    return {"snippets": "\n".join(web_results), "images": final_images}
+
+
+def generate_web_answer(question: str, snippets: str) -> tuple[str, str]:
+    today_str = get_ist_now().strftime("%A, %B %d, %Y at %I:%M %p IST")
+    q_low = (question or "").lower()
+    is_image_query = any(w in q_low for w in ["image", "images", "photo", "photos", "picture", "pictures", "wallpaper", "wallpapers", "pic"])
+    is_sports_query = any(w in q_low for w in ["cricket", "score", "scores", "match", "ipl", "t20", "odi", "test", "world cup", "vs", "football"])
+
+    if is_image_query:
+        prompt = f"""
+        You are QueryMind AI. The user asked for images/photos for: "{question}".
+        Do NOT suggest websites, apps, or platforms like Pinterest, Unsplash, Pexels, Tenor, GIPHY, or Instagram, and do NOT write tables or search tips.
+        Reply in ONE complete, direct sentence stating that the requested images are shown below for preview and download.
+        Reply in English by default.
+        """
+        return call_groq_safe(prompt, json_mode=False, temperature=0.15, max_tokens=160)
+
+    if is_sports_query:
+        prompt = f"""
+        You are QueryMind AI. Current exact local date and time is: {today_str}.
+        The user is asking for cricket/sports match scores: "{question}".
+        Directly extract and display the actual match names, team scores, overs, status, or recent match results found in the Search Results below using clean bullet points or a concise match summary.
+        Search Results:
+        {snippets if snippets.strip() else "No live score snippets returned at this moment."}
+        """
+        return call_groq_safe(prompt, json_mode=False, temperature=0.2, max_tokens=550)
+
+    prompt = f"""
+    You are QueryMind AI. Current exact local date, day, and time is: {today_str}.
+    Answer the user's question clearly and helpfully using the search results below.
+    Do NOT suggest external websites or apps; answer the question directly.
+    User Question: {question}
+    Search Results:
+    {snippets if snippets.strip() else "No live snippets returned; provide the best factual overview directly."}
+    """
+    return call_groq_safe(prompt, json_mode=False, temperature=0.2, max_tokens=450)
 
 
 def extract_document_text(file_storage, ext: str, max_chars: int = 12000) -> tuple[str, str]:
     raw = file_storage.read()
     if ext == ".txt":
-        txt = raw.decode("utf-8", errors="replace").strip()
-        return txt[:max_chars], "TXT File"
+        return raw.decode("utf-8", errors="replace").strip()[:max_chars], "TXT File"
 
     if ext == ".pdf":
         if PdfReader is None:
@@ -105,243 +485,74 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 12000) -> tup
     return "", "Unsupported"
 
 
-def get_available_models(headers: dict) -> list:
-    now = time.time()
-    if _MODEL_CACHE["models"] and (now - _MODEL_CACHE["ts"]) < 3600:
-        return _MODEL_CACHE["models"]
-    try:
-        r = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=5)
-        if r.status_code == 200:
-            items = r.json().get("data", [])
-            ids = [
-                m.get("id")
-                for m in items
-                if m.get("id")
-                and not any(skip in m.get("id").lower() for skip in ["whisper", "guard", "tts", "playai", "embed", "allam"])
-            ]
-            if ids:
-                _MODEL_CACHE["models"] = ids
-                _MODEL_CACHE["ts"] = now
-                return ids
-    except Exception:
-        pass
-    return []
+def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: str) -> tuple[str, str]:
+    if not GROQ_API_KEY:
+        return "GROQ_API_KEY is not set.", ""
 
-
-def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
-    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
-        return "GROQ_API_KEY set cheyyaledu.", ""
-
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json",
-    }
-
-    candidates = [
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant",
-        "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
-    ]
-    for m in get_available_models(headers):
-        if m not in candidates:
-            candidates.append(m)
-
-    last_err = ""
-    for model_name in candidates[:4]:
+    now = time.monotonic()
+    vision_model = _VISION_MODEL_CACHE["value"] if now < _VISION_MODEL_CACHE["expires_at"] else None
+    if vision_model is None:
         try:
-            r = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers=headers,
-                json={
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": system_msg},
-                        {"role": "user", "content": user_msg},
-                    ],
-                    "temperature": 0.4,
-                },
-                timeout=18,
+            r = requests.get(
+                "https://api.groq.com/openai/v1/models",
+                headers={"Authorization": f"Bearer {GROQ_API_KEY}"},
+                timeout=5,
             )
             if r.status_code == 200:
-                data = r.json()
-                reply = data["choices"][0]["message"]["content"].strip()
-                return reply, model_name
-            last_err = f"({model_name} -> {r.status_code}): {r.text[:160]}"
-            if r.status_code not in (400, 404):
-                return f"Groq API Error {last_err}", ""
-        except Exception as e:
-            last_err = f"({model_name}): {e}"
+                avail = [m.get("id") for m in (r.json().get("data") or []) if m.get("id")]
+                for vm in [
+                    "meta-llama/llama-4-scout-17b-16e-instruct",
+                    "meta-llama/llama-4-maverick-17b-128e-instruct",
+                    "llama-3.2-90b-vision-preview",
+                    "llama-3.2-11b-vision-preview",
+                ]:
+                    if vm in avail:
+                        vision_model = vm
+                        break
+        except Exception:
+            pass
+        _VISION_MODEL_CACHE["value"] = vision_model
+        _VISION_MODEL_CACHE["expires_at"] = now + _CACHE_TTL_SECONDS
 
-    return f"Groq Request Failed {last_err}", ""
+    if vision_model:
+        mime = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
+        data_url = f"data:{mime};base64,{base64.b64encode(img_bytes).decode('utf-8')}"
+        try:
+            resp = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers={
+                    "Authorization": f"Bearer {GROQ_API_KEY}",
+                    "Content-Type": "application/json",
+                },
+                json={
+                    "model": vision_model,
+                    "messages": [
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": user_prompt},
+                                {"type": "image_url", "image_url": {"url": data_url}},
+                            ],
+                        }
+                    ],
+                    "temperature": 0.3,
+                    "max_tokens": 700,
+                },
+                timeout=20,
+            )
+            if resp.status_code == 200:
+                content = ((resp.json().get("choices") or [{}])[0].get("message") or {}).get("content", "").strip()
+                if content:
+                    return content, vision_model
+        except Exception:
+            pass
 
-
-def _fallback_queries(query: str) -> tuple[list[str], str]:
-    cleaned = re.sub(
-        r"\b(image|images|photo|photos|picture|pictures|wallpaper|wallpapers|draw|pic|pics|show|me|please|with|and|a|an|the|for|of|in)\b",
-        " ",
-        query.lower(),
+    return call_groq_safe(
+        f"You are QueryMind AI. User uploaded an image ({ext}) with instruction: {user_prompt}. Respond clearly in bullet points.",
+        json_mode=False,
+        temperature=0.3,
+        max_tokens=500,
     )
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    words = [w for w in cleaned.split() if len(w) >= 2]
-    queries: list[str] = []
-    if cleaned:
-        queries.append(cleaned)
-    for w in words[:3]:
-        if w not in queries:
-            queries.append(w)
-    if not queries:
-        queries = [query.strip() or "nature"]
-    overlay = (cleaned or query.strip()).title()[:30]
-    return queries[:4], overlay
-
-
-def _groq_image_plan(query: str) -> tuple[list[str], str]:
-    fallback_qs, fallback_ov = _fallback_queries(query)
-
-    sys_msg = (
-        "You help search real photographs for any user topic. Return ONLY valid JSON with keys: "
-        "'queries' (a list of up to 4 concise real-photo search phrases tailored to the user's topic, "
-        "without filler words like 'images' or 'photos') "
-        "and 'overlay' (a short 1-4 word title/label to display over the images)."
-    )
-    raw_reply, model_used = call_groq(sys_msg, query)
-    if not model_used:
-        return fallback_qs, fallback_ov
-
-    try:
-        json_match = re.search(r"\{.*\}", raw_reply, re.DOTALL)
-        parsed = json.loads(json_match.group(0) if json_match else raw_reply)
-        qs = [str(x).strip() for x in (parsed.get("queries") or []) if str(x).strip()][:4]
-        ov = str(parsed.get("overlay") or "").strip()[:32]
-        if qs:
-            return qs, (ov or fallback_ov)
-    except Exception:
-        pass
-
-    return fallback_qs, fallback_ov
-
-
-def _is_unusual_image(img_url: str, title: str, query: str) -> bool:
-    if not img_url.startswith(("http://", "https://")):
-        return True
-    parsed = urllib.parse.urlparse(img_url)
-    path_low = parsed.path.lower()
-
-    if any(path_low.endswith(ext) for ext in (".svg", ".gif", ".tif", ".tiff", ".pdf", ".ogg", ".ogv", ".webm")):
-        return True
-
-    combined = re.sub(r"[_\-/]+", " ", f"{path_low} {title.lower()}")
-    words = set(re.findall(r"[a-z0-9]+", combined))
-    q_low = query.lower()
-
-    for bad in UNUSUAL_KEYWORDS:
-        if bad in words and bad not in q_low:
-            return True
-
-    return False
-
-
-def _search_openverse(term: str, overlay: str, query: str, seen_urls: set[str], limit: int = 4) -> list[dict]:
-    out: list[dict] = []
-    try:
-        resp = requests.get(
-            "https://api.openverse.org/v1/images/",
-            params={
-                "q": term,
-                "page_size": "24",
-                "page": str(random.randint(1, 3)),
-            },
-            headers={"User-Agent": "QueryMindAI/1.0"},
-            timeout=7,
-        )
-        if resp.status_code == 200:
-            results = resp.json().get("results") or []
-            for item in results:
-                width = item.get("width") or 0
-                height = item.get("height") or 0
-                if (width and width < 300) or (height and height < 200):
-                    continue
-                img_url = (item.get("url") or item.get("thumbnail") or "").strip()
-                title = (item.get("title") or term).strip()
-                if not img_url or img_url in seen_urls:
-                    continue
-                if _is_unusual_image(img_url, title, query):
-                    continue
-                seen_urls.add(img_url)
-                out.append({
-                    "title": title[:60],
-                    "overlay_text": overlay,
-                    "img_url": img_url,
-                })
-                if len(out) >= limit:
-                    break
-    except Exception:
-        pass
-    return out
-
-
-def _search_commons(term: str, overlay: str, query: str, seen_urls: set[str], limit: int = 4) -> list[dict]:
-    out: list[dict] = []
-    headers = {"User-Agent": "QueryMindAI/1.0 (https://querymind-ai-h8i1.onrender.com)"}
-    try:
-        resp = requests.get(
-            "https://commons.wikimedia.org/w/api.php",
-            params={
-                "action": "query",
-                "generator": "search",
-                "gsrsearch": term,
-                "gsrnamespace": "6",
-                "gsrlimit": "20",
-                "prop": "imageinfo",
-                "iiprop": "url",
-                "iiurlwidth": "640",
-                "format": "json",
-            },
-            headers=headers,
-            timeout=7,
-        )
-        if resp.status_code == 200:
-            pages = (resp.json().get("query") or {}).get("pages") or {}
-            for page in pages.values():
-                raw_title = (page.get("title") or "").replace("File:", "")
-                clean_title = os.path.splitext(raw_title)[0].replace("_", " ").strip()
-                ii_list = page.get("imageinfo") or []
-                if not ii_list:
-                    continue
-                info = ii_list[0]
-                img_url = (info.get("thumburl") or info.get("url") or "").strip()
-                if not img_url or img_url in seen_urls:
-                    continue
-                if _is_unusual_image(img_url, clean_title, query):
-                    continue
-                seen_urls.add(img_url)
-                out.append({
-                    "title": clean_title[:60] or term,
-                    "overlay_text": overlay,
-                    "img_url": img_url,
-                })
-                if len(out) >= limit:
-                    break
-    except Exception:
-        pass
-    return out
-
-
-def search_real_images(query: str, limit: int = 12) -> tuple[list[dict], str]:
-    search_queries, overlay = _groq_image_plan(query)
-    images_out: list[dict] = []
-    seen_urls: set[str] = set()
-
-    for term in search_queries:
-        if len(images_out) >= limit:
-            break
-        images_out.extend(_search_openverse(term, overlay, query, seen_urls, limit=4))
-        if len(images_out) < limit:
-            images_out.extend(_search_commons(term, overlay, query, seen_urls, limit=4))
-
-    random.shuffle(images_out)
-    return images_out[:limit], overlay
 
 
 TPL = """<!DOCTYPE html>
@@ -985,7 +1196,7 @@ TPL = """<!DOCTYPE html>
             {% if m.gallery %}
             <div class="img-gallery">
               {% for g in m.gallery %}
-              <div class="img-tile" onclick="openLightbox('{{ g.img_url }}', '{{ g.overlay_text }} — {{ g.title }}')">
+              <div class="img-tile" onclick="openLightbox('{{ g.img_url }}', '{{ g.overlay_text }}')">
                 <img
                   src="{{ g.img_url }}"
                   alt="{{ g.overlay_text }}"
@@ -1012,7 +1223,7 @@ TPL = """<!DOCTYPE html>
       <div id="plusMenu" class="plus-menu">
         <button type="button" class="plus-item" onclick="triggerFileUpload()">📎 Upload File (PDF/DOCX/PPTX/PNG/JPG/TXT)</button>
         <button type="button" class="plus-item" onclick="selectTool('Disease prediction check: I have fever, cough, and body ache for 2 days. Possible conditions and precautions?')">🩺 Disease Prediction</button>
-        <button type="button" class="plus-item" onclick="selectTool('sunset over ocean images')">🖼️ Search Images</button>
+        <button type="button" class="plus-item" onclick="selectTool('good evening images')">🖼️ Search Images</button>
         <button type="button" class="plus-item" onclick="selectTool('Write Python code for a simple Flask route')">💻 Write Code</button>
         <button type="button" class="plus-item" onclick="selectTool('current time and date')">🕒 Current Time &amp; Date</button>
       </div>
@@ -1139,6 +1350,16 @@ TPL = """<!DOCTYPE html>
 </html>"""
 
 
+@app.route("/api/image", methods=["POST"])
+def api_image():
+    payload = request.get_json(silent=True) or {}
+    q = (payload.get("prompt") or "").strip()
+    if not q:
+        return jsonify({"ok": False, "images": []}), 400
+    res = search_internet(q, limit=6)
+    return jsonify({"ok": True, "images": res.get("images") or []})
+
+
 @app.route("/", methods=["GET", "POST"])
 def home():
     try:
@@ -1175,29 +1396,17 @@ def home():
                 try:
                     doc_text, meta_info = extract_document_text(up_file, ext)
                     if not doc_text.strip():
-                        messages.append({
-                            "role": "assistant",
-                            "text": f"Could not extract text from **{fname}**.",
-                        })
+                        messages.append({"role": "assistant", "text": f"Could not extract text from **{fname}**."})
                     else:
-                        sys_prompt = (
-                            "You are QueryMind AI, an expert document analyst. "
-                            "Provide a clear, well-structured bullet-point summary of the uploaded file content. "
-                            "Use concise bold lead-ins for each bullet point and highlight key takeaways."
+                        prompt = (
+                            f"You are QueryMind AI. Summarize and answer based on '{fname}' ({meta_info}).\n"
+                            f"Instruction: {user_prompt}\n\nContent:\n{doc_text}"
                         )
-                        combined = (
-                            f"File Name: {fname} ({meta_info})\n"
-                            f"User Instruction: {user_prompt}\n\n"
-                            f"Extracted Content:\n{doc_text}"
-                        )
-                        ans, model_used = call_groq(sys_prompt, combined)
-                        tag = f"\n\n*[Bullet Summary • {meta_info} • Model: {model_used}]*" if model_used else ""
+                        ans, model_used = call_groq_safe(prompt, json_mode=False, temperature=0.2, max_tokens=700)
+                        tag = f"\n\n*[Summary • {meta_info} • Model: {model_used}]*" if model_used else ""
                         messages.append({"role": "assistant", "text": f"{ans}{tag}"})
                 except Exception as e:
-                    messages.append({
-                        "role": "assistant",
-                        "text": f"Error reading **{fname}**: {e}",
-                    })
+                    messages.append({"role": "assistant", "text": f"Error reading **{fname}**: {e}"})
 
             session["messages"] = messages[-6:]
             session["recent_titles"] = recent_titles
@@ -1208,57 +1417,48 @@ def home():
                 recent_titles = ([q[:28]] + recent_titles)[:5]
 
             q_lower = q.lower()
-            is_time_q = any(w in q_lower for w in ["current time", "current date", "what time", "what date", "today's date", "time now", "date now"])
-            is_disease_q = any(w in q_lower for w in ["disease prediction", "predict disease", "symptoms", "fever", "cough", "pain", "infection", "diagnosis", "health check"])
+            is_time_q = any(
+                w in q_lower for w in ["current time", "current date", "what time", "what date", "today's date", "time now", "date now"]
+            )
+            is_disease_q = any(
+                w in q_lower for w in ["disease prediction", "predict disease", "symptoms", "fever", "cough", "pain", "infection", "diagnosis", "health check"]
+            )
             is_img = any(
                 w in q_lower
-                for w in ["image", "images", "photo", "photos", "picture", "pictures", "wallpaper", "draw", "pic", "pics", "greeting", "scenery", "art", "generate image", "create image"]
+                for w in ["image", "images", "photo", "photos", "picture", "pictures", "wallpaper", "wallpapers", "draw", "pic", "pics", "greeting", "scenery", "art"]
             )
 
             if is_time_q and not is_img:
-                ist_now = get_current_ist_str()
-                messages.append({
-                    "role": "assistant",
-                    "text": f"Current Date & Time (IST): **{ist_now}**",
-                })
+                messages.append({"role": "assistant", "text": f"Current Date & Time (IST): **{get_current_ist_str()}**"})
             elif is_disease_q and not is_img:
-                sys_prompt = (
-                    "You are QueryMind AI Health Assistant. Based on the user's symptoms or health query, "
-                    "list possible conditions/causes in clear bullet points, suggested self-care/precautions, "
-                    "and red-flag symptoms requiring urgent medical care. Always include a brief note that this "
-                    "is informational and not a medical diagnosis—consult a qualified doctor."
+                prompt = (
+                    "You are QueryMind AI Health Assistant. Analyze the symptoms clearly in bullet points: "
+                    "possible conditions, self-care precautions, when to see a doctor, and a brief note that this is informational only.\n\n"
+                    f"User Input: {q}"
                 )
-                ans, model_used = call_groq(sys_prompt, q)
-                tag = f"\n\n*[Disease Prediction & Triage • Model: {model_used}]*" if model_used else ""
+                ans, model_used = call_groq_safe(prompt, json_mode=False, temperature=0.2, max_tokens=700)
+                tag = f"\n\n*[Health Assistant • Model: {model_used}]*" if model_used else ""
                 messages.append({"role": "assistant", "text": f"{ans}{tag}"})
             elif is_img:
-                gallery, overlay = search_real_images(q, limit=12)
-                if gallery:
-                    messages.append({
-                        "role": "assistant",
-                        "text": f"**{overlay}** photos for *{q}*:",
-                        "gallery": gallery,
-                    })
-                else:
-                    messages.append({
-                        "role": "assistant",
-                        "text": f"No clean matching images found right now for **{q}**.",
-                    })
-            else:
-                ist_now = get_current_ist_str()
-                sys_prompt = (
-                    f"You are QueryMind AI, a helpful, direct AI assistant. "
-                    f"Current date and time in India (IST) is {ist_now}. "
-                    "Answer the user's question directly, accurately, and clearly without extra web search suggestions or filler. "
-                    "Respond in English unless the user explicitly asks in another language. "
-                    "Use clean Markdown formatting and fenced code blocks (```language) whenever providing code."
-                )
-                ans, model_used = call_groq(sys_prompt, q)
-                tag = f"\n\n*[Model: {model_used}]*" if model_used else ""
+                web_res = search_internet(q, wiki_topic=_extract_core_subject(q), limit=6)
+                ans, _ = generate_web_answer(q, web_res.get("snippets") or "")
+                overlay_label = _extract_core_subject(q).title()[:30] or "Photo"
+                gallery = [{"img_url": u, "overlay_text": overlay_label} for u in (web_res.get("images") or [])]
                 messages.append({
                     "role": "assistant",
-                    "text": f"{ans}{tag}",
+                    "text": ans,
+                    "gallery": gallery,
                 })
+            else:
+                today_str = get_current_ist_str()
+                prompt = (
+                    f"You are QueryMind AI, a helpful, direct AI assistant. Current exact local date and time is: {today_str}.\n"
+                    "Answer clearly and directly in English unless another language is requested.\n\n"
+                    f"User Question: {q}"
+                )
+                ans, model_used = call_groq_safe(prompt, json_mode=False, temperature=0.2, max_tokens=600)
+                tag = f"\n\n*[Model: {model_used}]*" if model_used else ""
+                messages.append({"role": "assistant", "text": f"{ans}{tag}"})
 
             session["messages"] = messages[-6:]
             session["recent_titles"] = recent_titles
