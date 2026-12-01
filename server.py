@@ -105,6 +105,20 @@ def _extract_image_keywords(query: str) -> str:
     return query.strip()
 
 
+def _build_overlay_label(query: str, title: str) -> str:
+    q_low = query.lower()
+    if "good evening" in q_low or "evening" in q_low:
+        return "Good Evening"
+    if "good morning" in q_low or "morning" in q_low:
+        return "Good Morning"
+    if "good night" in q_low or "night" in q_low:
+        return "Good Night"
+    kw = _extract_image_keywords(query)
+    if kw:
+        return kw.title()[:32]
+    return (title or "Photo")[:32]
+
+
 def search_real_images(query: str, limit: int = 6) -> list[dict]:
     kw = _extract_image_keywords(query)
     search_terms = [kw]
@@ -157,6 +171,7 @@ def search_real_images(query: str, limit: int = 6) -> list[dict]:
                 seen_urls.add(img_url)
                 images_out.append({
                     "title": clean_title or term,
+                    "overlay_text": _build_overlay_label(query, clean_title or term),
                     "img_url": img_url,
                 })
                 if len(images_out) >= limit:
@@ -472,36 +487,90 @@ TPL = """<!DOCTYPE html>
     color: inherit;
   }
 
-  /* Chrome-style Image Grid */
+  /* Image Grid + Overlay Text */
   .img-gallery {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
     gap: 12px;
     margin-top: 10px;
     width: 100%;
   }
   .img-tile {
-    background: #f8fafc;
+    position: relative;
+    background: #0f172a;
     border: 1px solid #e5e7eb;
     border-radius: 12px;
     overflow: hidden;
-    display: flex;
-    flex-direction: column;
+    cursor: pointer;
+    height: 155px;
   }
   .img-tile img {
     width: 100%;
-    height: 145px;
+    height: 100%;
     object-fit: cover;
     display: block;
-    background: #e2e8f0;
   }
-  .img-caption {
-    padding: 7px 10px;
-    font-size: 12px;
-    color: #374151;
+  .img-overlay {
+    position: absolute;
+    inset: auto 0 0 0;
+    padding: 22px 10px 8px;
+    background: linear-gradient(to top, rgba(15, 23, 42, 0.88), rgba(15, 23, 42, 0));
+    color: #ffffff;
+    font-size: 12.5px;
+    font-weight: 600;
+    letter-spacing: 0.2px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+
+  /* Lightbox Modal */
+  .lightbox {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.82);
+    z-index: 200;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .lightbox.open { display: flex; }
+  .lightbox-card {
+    background: #ffffff;
+    border-radius: 14px;
+    padding: 12px;
+    max-width: 720px;
+    width: 100%;
+    box-shadow: 0 20px 45px rgba(0, 0, 0, 0.35);
+  }
+  .lightbox-card img {
+    width: 100%;
+    max-height: 70vh;
+    object-fit: contain;
+    border-radius: 10px;
+    display: block;
+    background: #0f172a;
+  }
+  .lightbox-footer {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    margin-top: 10px;
+    font-size: 13px;
+    color: #1f2937;
+    font-weight: 600;
+  }
+  .lightbox-close {
+    border: 1px solid #d1d5db;
+    background: #f8fafc;
+    color: #111827;
+    border-radius: 8px;
+    padding: 5px 12px;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
   }
 
   /* Pill Input Bar + Inside Mic + Plus Popover + File Chip */
@@ -671,6 +740,16 @@ TPL = """<!DOCTYPE html>
 
 <div id="overlay" class="overlay" onclick="toggleSidebar()"></div>
 
+<div id="lightbox" class="lightbox" onclick="closeLightbox(event)">
+  <div class="lightbox-card" onclick="event.stopPropagation()">
+    <img id="lightboxImg" src="" alt="">
+    <div class="lightbox-footer">
+      <span id="lightboxCaption"></span>
+      <button type="button" class="lightbox-close" onclick="closeLightbox()">✕ Close</button>
+    </div>
+  </div>
+</div>
+
 <aside id="sidebar" class="sidebar">
   <div>
     <div class="brand-row">
@@ -742,9 +821,9 @@ TPL = """<!DOCTYPE html>
             {% if m.gallery %}
             <div class="img-gallery">
               {% for g in m.gallery %}
-              <div class="img-tile">
-                <img src="{{ g.img_url }}" alt="{{ g.title }}" loading="lazy" onerror="this.parentElement.style.display='none'">
-                <div class="img-caption" title="{{ g.title }}">{{ g.title }}</div>
+              <div class="img-tile" onclick="openLightbox('{{ g.img_url }}', '{{ g.overlay_text }} — {{ g.title }}')">
+                <img src="{{ g.img_url }}" alt="{{ g.overlay_text }}" loading="lazy" onerror="this.parentElement.style.display='none'">
+                <div class="img-overlay">{{ g.overlay_text }}</div>
               </div>
               {% endfor %}
             </div>
@@ -786,6 +865,14 @@ TPL = """<!DOCTYPE html>
   let recognition = null;
   let isListening = false;
 
+  function openLightbox(url, caption) {
+    document.getElementById('lightboxImg').src = url;
+    document.getElementById('lightboxCaption').textContent = caption;
+    document.getElementById('lightbox').classList.add('open');
+  }
+  function closeLightbox() {
+    document.getElementById('lightbox').classList.remove('open');
+  }
   function toggleVoiceInput() {
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     const btn = document.getElementById('micBtn');
