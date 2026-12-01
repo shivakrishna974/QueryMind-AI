@@ -18,7 +18,7 @@ app.config["MAX_CONTENT_LENGTH"] = 15 * 1024 * 1024  # 15 MB upload limit
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 POLLINATIONS_API_KEY = os.environ.get(
-    "POLLINATIONS_API_KEY", "sk_LtbEBcuxcVZZlQcQJgLRIcibEBatMbBJ"
+    "POLLINATIONS_API_KEY", "bBRIsR0lwRciVCZ9PNh7GGAEZ4JgZRe1"
 ).strip()
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 
