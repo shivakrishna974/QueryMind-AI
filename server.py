@@ -6,7 +6,7 @@ import time
 import urllib.parse
 from datetime import datetime, timezone, timedelta
 import requests
-from flask import Flask, request, render_template_string, session, redirect, url_for, Response, jsonify
+from flask import Flask, request, render_template_string, session, redirect, url_for, Response
 
 try:
     from pypdf import PdfReader
@@ -96,9 +96,9 @@ def _extract_image_keywords(query: str) -> str:
         "image", "images", "photo", "photos", "picture", "pictures",
         "wallpaper", "wallpapers", "draw", "pic", "pics", "greeting",
         "scenery", "art", "generate", "create", "show", "me", "a", "an",
-        "the", "with", "for", "of", "in", "on", "and", "good", "evening", "morning", "night"
+        "the", "with", "for", "of", "in", "on", "and", "good"
     }
-    words = [w.strip(".,!?:;\"'()") for w in query.lower().split()]
+    words = [w.strip(".,!?:;\"'()/") for w in query.lower().split()]
     kept = [w for w in words if w and w not in stop_words]
     if kept:
         return " ".join(kept[:4])
@@ -110,10 +110,13 @@ def search_real_images(query: str, limit: int = 6) -> list[dict]:
     search_terms = [kw]
     if kw != query.strip().lower():
         search_terms.append(query.strip())
+    if "sunset" not in kw.lower() and any(w in query.lower() for w in ["evening", "good evening"]):
+        search_terms.append("sunset")
 
     images_out: list[dict] = []
     seen_urls: set[str] = set()
-    headers = {"User-Agent": "QueryMindAI/1.0 (contact@querymind.local)"}
+    headers = {"User-Agent": "QueryMindAI/1.0 (https://querymind-ai-h8i1.onrender.com)"}
+    blocked_exts = (".svg", ".tif", ".tiff", ".pdf", ".ogg", ".ogv", ".webm", ".wav", ".mp3", ".flac", ".djvu")
 
     for term in search_terms:
         if len(images_out) >= limit:
@@ -126,9 +129,9 @@ def search_real_images(query: str, limit: int = 6) -> list[dict]:
                     "generator": "search",
                     "gsrsearch": term,
                     "gsrnamespace": "6",
-                    "gsrlimit": limit * 2,
+                    "gsrlimit": limit * 3,
                     "prop": "imageinfo",
-                    "iiprop": "url|extmetadata",
+                    "iiprop": "url",
                     "iiurlwidth": 640,
                     "format": "json",
                 },
@@ -145,13 +148,11 @@ def search_real_images(query: str, limit: int = 6) -> list[dict]:
                 if not ii_list:
                     continue
                 info = ii_list[0]
-                img_url = info.get("thumburl") or info.get("url") or ""
+                img_url = (info.get("thumburl") or info.get("url") or "").strip()
                 if not img_url or img_url in seen_urls:
                     continue
-                low_u = img_url.lower()
-                if low_u.endswith((".svg", ".tif", ".tiff", ".pdf", ".ogg", ".ogv", ".webm")):
-                    continue
-                if not any(low_u.endswith(ext) or f"/{640}px-" in low_u for ext in (".jpg", ".jpeg", ".png", ".webp")):
+                low_path = urllib.parse.urlparse(img_url).path.lower()
+                if any(low_path.endswith(ext) for ext in blocked_exts):
                     continue
                 seen_urls.add(img_url)
                 images_out.append({
