@@ -3,7 +3,9 @@ import io
 import os
 import random
 import time
+import urllib.parse
 from datetime import datetime, timezone, timedelta
+from html.parser import HTMLParser
 import requests
 from flask import Flask, request, render_template_string, session, redirect, url_for, Response, jsonify
 
@@ -22,16 +24,15 @@ try:
 except ImportError:
     Presentation = None
 
-try:
-    from PIL import Image, ImageDraw, ImageFilter, ImageFont
-except ImportError:
-    Image = None
-
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-secret-key-2026")
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB upload limit
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+POLLINATIONS_API_KEY = os.environ.get(
+    "POLLINATIONS_API_KEY", "sk_LtbEBcuxcVZZlQcQJgLRIcibEBatMbBJ"
+).strip()
+HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
@@ -95,80 +96,234 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 12000) -> tup
     return "", "Unsupported"
 
 
-def _pick_palette(prompt_lower: str) -> tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]:
-    if any(k in prompt_lower for k in ["evening", "sunset", "twilight", "dusk", "orange"]):
-        return (24, 18, 56), (234, 88, 12), (251, 191, 36)
-    if any(k in prompt_lower for k in ["night", "moon", "stars", "midnight"]):
-        return (8, 15, 38), (30, 58, 138), (125, 211, 252)
-    if any(k in prompt_lower for k in ["morning", "sunrise", "dawn", "nature", "forest", "green"]):
-        return (15, 68, 72), (16, 185, 129), (253, 224, 71)
-    return (15, 23, 42), (37, 99, 235), (56, 189, 248)
+class _DDGParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.results = []
+        self._in_title = False
+        self._in_snippet = False
+        self._cur_title = []
+        self._cur_href = ""
+        self._cur_snippet = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        cls = attr_map.get("class", "")
+        if tag == "a" and ("result__a" in cls or "result-link" in cls):
+            self._in_title = True
+            self._cur_title = []
+            self._cur_href = attr_map.get("href", "")
+        elif tag in ("a", "div", "span") and ("result__snippet" in cls or "result-snippet" in cls):
+            self._in_snippet = True
+            self._cur_snippet = []
+
+    def handle_endtag(self, tag):
+        if self._in_title and tag == "a":
+            self._in_title = False
+            title_txt = "".join(self._cur_title).strip()
+            href = self._cur_href.strip()
+            if "uddg=" in href:
+                q_part = href.split("uddg=", 1)[1].split("&", 1)[0]
+                href = urllib.parse.unquote(q_part)
+            if title_txt and href.startswith("http"):
+                self.results.append({"title": title_txt, "url": href, "snippet": ""})
+        elif self._in_snippet and tag in ("a", "div", "span"):
+            self._in_snippet = False
+            snip_txt = " ".join("".join(self._cur_snippet).split()).strip()
+            if snip_txt and self.results and not self.results[-1]["snippet"]:
+                self.results[-1]["snippet"] = snip_txt
+
+    def handle_data(self, data):
+        if self._in_title:
+            self._cur_title.append(data)
+        elif self._in_snippet:
+            self._cur_snippet.append(data)
+
+
+def search_web(query: str, max_results: int = 4) -> list[dict]:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    results: list[dict] = []
+
+    for method in ("get", "post"):
+        try:
+            if method == "get":
+                resp = requests.get(
+                    "https://html.duckduckgo.com/html/",
+                    params={"q": query, "kl": "in-en"},
+                    headers=headers,
+                    timeout=5,
+                )
+            else:
+                resp = requests.post(
+                    "https://html.duckduckgo.com/html/",
+                    data={"q": query, "kl": "in-en"},
+                    headers=headers,
+                    timeout=5,
+                )
+            if resp.status_code == 200 and "anomaly-modal" not in resp.text.lower():
+                parser = _DDGParser()
+                parser.feed(resp.text)
+                for item in parser.results:
+                    if "duckduckgo.com" in item["url"]:
+                        continue
+                    results.append(item)
+                    if len(results) >= max_results:
+                        return results
+                if results:
+                    return results
+        except Exception:
+            pass
+
+    try:
+        ddg_json = requests.get(
+            "https://api.duckduckgo.com/",
+            params={"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"},
+            headers={"User-Agent": headers["User-Agent"]},
+            timeout=4,
+        )
+        if ddg_json.status_code == 200:
+            payload = ddg_json.json()
+            if payload.get("AbstractText"):
+                results.append({
+                    "title": payload.get("Heading") or query,
+                    "url": payload.get("AbstractURL") or "https://duckduckgo.com",
+                    "snippet": payload.get("AbstractText"),
+                })
+            for topic in payload.get("RelatedTopics", [])[:max_results]:
+                if isinstance(topic, dict) and topic.get("Text"):
+                    results.append({
+                        "title": topic.get("Text")[:65],
+                        "url": topic.get("FirstURL") or "https://duckduckgo.com",
+                        "snippet": topic.get("Text"),
+                    })
+            if results:
+                return results[:max_results]
+    except Exception:
+        pass
+
+    return results[:max_results]
+
+
+def search_sources_images(query: str, limit: int = 3) -> list[dict]:
+    found: list[dict] = []
+
+    try:
+        wm = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": f"File:{query}",
+                "gsrnamespace": "6",
+                "gsrlimit": limit,
+                "prop": "imageinfo",
+                "iiprop": "url",
+                "iiurlwidth": 640,
+                "format": "json",
+            },
+            headers={"User-Agent": "QueryMindAI/1.0"},
+            timeout=4,
+        )
+        if wm.status_code == 200:
+            pages = wm.json().get("query", {}).get("pages", {})
+            for p in pages.values():
+                title = (p.get("title") or "").replace("File:", "")
+                ii_list = p.get("imageinfo") or []
+                if ii_list:
+                    info = ii_list[0]
+                    img_u = info.get("thumburl") or info.get("url")
+                    page_u = info.get("descriptionurl") or f"https://commons.wikimedia.org/wiki/{urllib.parse.quote(p.get('title', ''))}"
+                    if img_u and img_u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                        found.append({
+                            "source": "Wikipedia / Wikimedia",
+                            "title": title,
+                            "img_url": img_u,
+                            "page_url": page_u,
+                        })
+                        if len(found) >= limit:
+                            return found
+    except Exception:
+        pass
+
+    pin_hits = search_web(f"site:pinterest.com {query}", max_results=1)
+    for h in pin_hits:
+        found.append({
+            "source": "Pinterest",
+            "title": h["title"],
+            "img_url": "",
+            "page_url": h["url"],
+        })
+        if len(found) >= limit:
+            return found
+
+    web_hits = search_web(f"{query} photo", max_results=1)
+    for h in web_hits:
+        u = h["url"]
+        found.append({
+            "source": "Internet",
+            "title": h["title"],
+            "img_url": u if u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")) else "",
+            "page_url": u,
+        })
+        if len(found) >= limit:
+            break
+
+    return found[:limit]
+
+
+def _is_rate_limit_image(img_bytes: bytes) -> bool:
+    if not img_bytes or len(img_bytes) < 500:
+        return True
+    head = img_bytes[:400].lower()
+    if b"<svg" in head or b"free limit reached" in head or b"busy right now" in head or (b"pollinations" in head and b"limit" in head):
+        return True
+    return False
 
 
 def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
-    if Image is None:
-        return None, "Pillow not installed."
+    clean_prompt = f"{prompt}, centered subject, crisp focus"
+    enc = urllib.parse.quote(clean_prompt)
+    key_param = f"&key={urllib.parse.quote(POLLINATIONS_API_KEY)}" if POLLINATIONS_API_KEY else ""
+    pollinations_url = (
+        f"https://image.pollinations.ai/prompt/{enc}"
+        f"?width=768&height=512&seed={seed}&model=flux&nologo=true{key_param}"
+    )
 
-    rng = random.Random(seed)
-    w, h = 768, 432
-    c_top, c_mid, c_glow = _pick_palette(prompt.lower())
+    for attempt in range(2):
+        try:
+            r = requests.get(pollinations_url, timeout=16)
+            ctype = r.headers.get("Content-Type", "").lower()
+            if r.status_code == 200 and ctype.startswith("image/") and not _is_rate_limit_image(r.content):
+                b64 = base64.b64encode(r.content).decode("utf-8")
+                return f"data:{ctype};base64,{b64}", "Pollinations Flux"
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(1.0)
 
-    img = Image.new("RGB", (w, h), c_top)
-    draw = ImageDraw.Draw(img)
+    if HF_TOKEN:
+        try:
+            hf_resp = requests.post(
+                "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell",
+                headers={
+                    "Authorization": f"Bearer {HF_TOKEN}",
+                    "Content-Type": "application/json",
+                },
+                json={"inputs": clean_prompt},
+                timeout=20,
+            )
+            ctype = hf_resp.headers.get("Content-Type", "").lower()
+            if hf_resp.status_code == 200 and ctype.startswith("image/") and len(hf_resp.content) > 500:
+                b64 = base64.b64encode(hf_resp.content).decode("utf-8")
+                return f"data:{ctype};base64,{b64}", "Hugging Face FLUX.1-schnell"
+        except Exception:
+            pass
 
-    for y in range(h):
-        t = y / max(1, h - 1)
-        if t < 0.65:
-            k = t / 0.65
-            r = int(c_top[0] + (c_mid[0] - c_top[0]) * k)
-            g = int(c_top[1] + (c_mid[1] - c_top[1]) * k)
-            b = int(c_top[2] + (c_mid[2] - c_top[2]) * k)
-        else:
-            k = (t - 0.65) / 0.35
-            r = int(c_mid[0] + (c_glow[0] - c_mid[0]) * k)
-            g = int(c_mid[1] + (c_glow[1] - c_mid[1]) * k)
-            b = int(c_mid[2] + (c_glow[2] - c_mid[2]) * k)
-        draw.line([(0, y), (w, y)], fill=(r, g, b))
-
-    sun_x = rng.randint(int(w * 0.28), int(w * 0.72))
-    sun_y = int(h * 0.56)
-    for rad in range(130, 15, -18):
-        alpha_factor = max(0.08, 1.0 - (rad / 150.0))
-        gr = min(255, int(c_glow[0] * alpha_factor + c_mid[0] * (1 - alpha_factor)))
-        gg = min(255, int(c_glow[1] * alpha_factor + c_mid[1] * (1 - alpha_factor)))
-        gb = min(255, int(c_glow[2] * alpha_factor + c_mid[2] * (1 - alpha_factor)))
-        draw.ellipse((sun_x - rad, sun_y - rad, sun_x + rad, sun_y + rad), fill=(gr, gg, gb))
-
-    for _ in range(36):
-        sx = rng.randint(10, w - 10)
-        sy = rng.randint(10, int(h * 0.45))
-        sr = rng.randint(1, 3)
-        draw.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill=(255, 255, 255))
-
-    horizon_y = int(h * 0.68)
-    pts = [(0, h)]
-    for x in range(0, w + 48, 48):
-        hy = horizon_y - rng.randint(10, 68)
-        pts.append((x, hy))
-    pts.append((w, h))
-    draw.polygon(pts, fill=(11, 15, 28))
-
-    img = img.filter(ImageFilter.GaussianBlur(radius=1.2))
-    draw = ImageDraw.Draw(img)
-
-    caption = prompt.strip().replace("\n", " ")
-    if len(caption) > 78:
-        caption = caption[:75].rstrip() + "..."
-
-    pad_x, pad_y = 22, h - 56
-    draw.rounded_rectangle((pad_x, pad_y, w - pad_x, h - 16), radius=10, fill=(10, 15, 28))
-    font = ImageFont.load_default()
-    draw.text((pad_x + 14, pad_y + 12), caption, fill=(248, 250, 252), font=font)
-
-    buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=True)
-    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-    return f"data:image/png;base64,{b64}", "QueryMind Studio (GROQ + PIL)"
+    return None, "Image service busy right now — tap Retry AI Image or check Wiki/Pinterest cards above."
 
 
 TPL = """<!DOCTYPE html>
@@ -475,6 +630,47 @@ TPL = """<!DOCTYPE html>
     padding: 0;
     color: inherit;
   }
+  .ref-grid {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
+    gap: 10px;
+    margin-top: 10px;
+    margin-bottom: 10px;
+  }
+  .ref-card {
+    background: #f8fafc;
+    border: 1px solid #e5e7eb;
+    border-radius: 12px;
+    padding: 8px;
+    font-size: 12.5px;
+  }
+  .ref-card img {
+    width: 100%;
+    height: 130px;
+    object-fit: cover;
+    border-radius: 8px;
+    margin-bottom: 6px;
+    display: block;
+  }
+  .ref-badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    color: #1d4ed8;
+    background: #eff6ff;
+    padding: 2px 7px;
+    border-radius: 999px;
+    margin-bottom: 4px;
+  }
+  .ref-title {
+    color: #111827;
+    font-weight: 600;
+    display: block;
+    text-decoration: none;
+    margin-top: 2px;
+    word-break: break-word;
+  }
+  .ref-title:hover { text-decoration: underline; }
   .gen-img-box {
     margin-top: 10px;
     background: #f8fafc;
@@ -493,6 +689,18 @@ TPL = """<!DOCTYPE html>
     color: #4b5563;
     margin-top: 6px;
   }
+  .retry-btn {
+    margin-top: 8px;
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #1e293b;
+    font-size: 12.5px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .retry-btn:hover { background: #f1f5f9; }
 
   /* Pill Input Bar + Inside Mic + Plus Popover + File Chip */
   .input-wrap {
@@ -702,7 +910,7 @@ TPL = """<!DOCTYPE html>
   <div class="container">
     <div class="hero-banner">
       <div class="hero-title">🧠 QueryMind AI</div>
-      <div class="hero-sub">Groq LLM • Direct Answers • Docs (PDF/DOCX/PPTX/IMG/TXT) • Disease Check • Images</div>
+      <div class="hero-sub">Groq LLM • Live Web Search • Docs (PDF/DOCX/PPTX/IMG/TXT) • Disease Check • Images</div>
     </div>
 
     <div class="divider"></div>
@@ -726,9 +934,23 @@ TPL = """<!DOCTYPE html>
           <div class="bubble">
             <div class="md-body raw-md">{{ m.text }}</div>
 
+            {% if m.web_images %}
+            <div class="ref-grid">
+              {% for item in m.web_images %}
+              <div class="ref-card">
+                <span class="ref-badge">{{ item.source }}</span>
+                {% if item.img_url %}
+                <img src="{{ item.img_url }}" alt="{{ item.title }}" loading="lazy" onerror="this.style.display='none'">
+                {% endif %}
+                <a class="ref-title" href="{{ item.page_url }}" target="_blank" rel="noopener noreferrer">{{ item.title }} ↗</a>
+              </div>
+              {% endfor %}
+            </div>
+            {% endif %}
+
             {% if m.img_prompt %}
             <div class="gen-img-box" data-prompt="{{ m.img_prompt }}" data-seed="{{ m.img_seed }}">
-              <div class="img-status">Generating image...</div>
+              <div class="img-status">Generating AI image...</div>
             </div>
             {% endif %}
           </div>
@@ -746,9 +968,10 @@ TPL = """<!DOCTYPE html>
       <div id="plusMenu" class="plus-menu">
         <button type="button" class="plus-item" onclick="triggerFileUpload()">📎 Upload File (PDF/DOCX/PPTX/PNG/JPG/TXT)</button>
         <button type="button" class="plus-item" onclick="selectTool('Disease prediction check: I have fever, cough, and body ache for 2 days. Possible conditions and precautions?')">🩺 Disease Prediction</button>
-        <button type="button" class="plus-item" onclick="selectTool('Good evening image with glowing sunset sky over calm water')">🖼️ Generate Image</button>
+        <button type="button" class="plus-item" onclick="selectTool('Good night image with glowing moon and stars')">🖼️ Image (Wiki / Pinterest / AI)</button>
         <button type="button" class="plus-item" onclick="selectTool('Write Python code for a simple Flask route')">💻 Write Code</button>
         <button type="button" class="plus-item" onclick="selectTool('current time and date')">🕒 Current Time &amp; Date</button>
+        <button type="button" class="plus-item" onclick="selectTool('Latest AI news today')">🌐 Web Search</button>
       </div>
 
       <form class="input-bar" method="POST" action="/" enctype="multipart/form-data">
@@ -854,6 +1077,7 @@ TPL = """<!DOCTYPE html>
   async function loadGeneratedBox(box) {
     const prompt = box.getAttribute('data-prompt');
     const seed = box.getAttribute('data-seed') || String(Math.floor(Math.random() * 999999));
+    box.innerHTML = '<div class="img-status">⏳ Generating AI visual...</div>';
     try {
       const res = await fetch('/api/image', {
         method: 'POST',
@@ -867,10 +1091,16 @@ TPL = """<!DOCTYPE html>
           <div class="img-status">Generated via ${data.provider}</div>
         `;
       } else {
-        box.innerHTML = `<div class="img-status">${data.reason || 'Visual prompt ready.'}</div>`;
+        box.innerHTML = `
+          <div class="img-status">⚠️ ${data.reason || 'AI image service busy right now.'}</div>
+          <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
+        `;
       }
     } catch (err) {
-      box.innerHTML = `<div class="img-status">Visual prompt ready.</div>`;
+      box.innerHTML = `
+        <div class="img-status">⚠️ Network error while loading image.</div>
+        <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
+      `;
     }
   }
   document.addEventListener('DOMContentLoaded', () => {
@@ -1101,7 +1331,7 @@ def home():
             is_disease_q = any(w in q_lower for w in ["disease prediction", "predict disease", "symptoms", "fever", "cough", "pain", "infection", "diagnosis", "health check"])
             is_img = any(
                 w in q_lower
-                for w in ["image", "images", "photo", "picture", "wallpaper", "draw", "pic", "greeting", "scenery", "art", "generate image", "create image"]
+                for w in ["image", "images", "photo", "picture", "wallpaper", "draw", "pic", "greeting", "scenery", "art", "pinterest", "wikipedia", "generate image", "create image"]
             )
 
             if is_time_q and not is_img:
@@ -1130,26 +1360,45 @@ def home():
                 if not model_used:
                     enhanced_prompt = q
                 seed = random.randint(1, 999999)
+                ref_items = search_sources_images(q, limit=3)
                 messages.append({
                     "role": "assistant",
-                    "text": f"**Visual Prompt:** {enhanced_prompt}",
+                    "text": f"**Wikipedia / Pinterest / Internet Results + AI Visual Prompt:** {enhanced_prompt}",
+                    "web_images": ref_items,
                     "img_prompt": enhanced_prompt,
                     "img_seed": seed,
                 })
             else:
                 ist_now = get_current_ist_str()
+                web_hits = search_web(q, max_results=4)
+                if web_hits:
+                    context_lines = []
+                    source_links = []
+                    for i, h in enumerate(web_hits, start=1):
+                        context_lines.append(
+                            f"[{i}] {h['title']}\nURL: {h['url']}\nSnippet: {h['snippet']}"
+                        )
+                        source_links.append(f"[{h['title']}]({h['url']})")
+                    web_context = "\n\n".join(context_lines)
+                    sources_md = "\n\n**Sources:** " + " • ".join(source_links[:3])
+                else:
+                    web_context = "No live web snippets returned."
+                    sources_md = ""
+
                 sys_prompt = (
-                    f"You are QueryMind AI, a helpful, direct AI assistant. "
+                    f"You are QueryMind AI, a helpful assistant grounded in web search results. "
                     f"Current date and time in India (IST) is {ist_now}. "
-                    "Answer the user's question directly, accurately, and clearly without extra web search suggestions or filler. "
+                    "Use the provided Web Search Results as your primary factual source so answers reflect up-to-date information from the web. "
+                    "If web results don't cover part of the question, state clearly what is not in the results rather than guessing. "
                     "Respond in English unless the user explicitly asks in another language. "
-                    "Use clean Markdown formatting and fenced code blocks (```language) whenever providing code."
+                    "Use clean Markdown formatting and fenced code blocks (```language) whenever providing code.\n\n"
+                    f"Web Search Results:\n{web_context}"
                 )
                 ans, model_used = call_groq(sys_prompt, q)
-                tag = f"\n\n*[Model: {model_used}]*" if model_used else ""
+                tag = f"\n\n*[Model: {model_used} • Web Search]*" if model_used else ""
                 messages.append({
                     "role": "assistant",
-                    "text": f"{ans}{tag}",
+                    "text": f"{ans}{sources_md}{tag}",
                 })
 
             session["messages"] = messages[-6:]
