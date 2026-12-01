@@ -94,7 +94,7 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 12000) -> tup
 def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
     clean_prompt = f"{prompt}, centered subject, crisp focus, seed {seed}"
     if not HF_TOKEN:
-        return None, "Add HF_TOKEN in Render Environment variables to enable direct AI image generation."
+        return None, "Running with GROQ_API_KEY only — visual prompt generated above."
 
     headers = {
         "Authorization": f"Bearer {HF_TOKEN}",
@@ -104,7 +104,7 @@ def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
         "black-forest-labs/FLUX.1-schnell",
         "stabilityai/stable-diffusion-3.5-large-turbo",
     ]
-    last_reason = "Hugging Face image service busy right now."
+    last_reason = "Image service busy right now."
 
     for model_id in models:
         try:
@@ -119,13 +119,14 @@ def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
                 b64 = base64.b64encode(hf_resp.content).decode("utf-8")
                 return f"data:{ctype};base64,{b64}", f"Hugging Face ({model_id.split('/')[-1]})"
             if hf_resp.status_code == 410:
-                last_reason = f"{model_id.split('/')[-1]} endpoint returned 410 (retired)."
+                last_reason = f"{model_id.split('/')[-1]} endpoint returned 410."
                 continue
             last_reason = f"{model_id.split('/')[-1]} returned status {hf_resp.status_code}."
         except Exception as e:
             last_reason = f"Request error: {e}"
 
     return None, f"{last_reason} Tap Retry AI Image."
+
 
 TPL = """<!DOCTYPE html>
 <html lang="en">
@@ -137,19 +138,20 @@ TPL = """<!DOCTYPE html>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body {
-    font-family: 'Google Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
     background: #ffffff;
-    color: #1f1f1f;
+    color: #1f2937;
     display: flex;
     min-height: 100vh;
     overflow-x: hidden;
   }
 
-  /* Gemini-style Left Sidebar */
+  /* Sidebar */
   .sidebar {
-    width: 270px;
-    background: #f0f4f9;
-    padding: 18px 14px;
+    width: 265px;
+    background: #f8fafc;
+    border-right: 1px solid #e5e7eb;
+    padding: 20px 16px;
     display: flex;
     flex-direction: column;
     justify-content: space-between;
@@ -161,14 +163,12 @@ TPL = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 4px 8px 16px;
+    margin-bottom: 18px;
   }
   .brand-title {
-    font-size: 19px;
-    font-weight: 600;
-    background: linear-gradient(90deg, #1a73e8, #9b72cb, #d96570);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
+    font-size: 18px;
+    font-weight: 700;
+    color: #111827;
     display: flex;
     align-items: center;
     gap: 8px;
@@ -179,46 +179,47 @@ TPL = """<!DOCTYPE html>
     border: none;
     font-size: 20px;
     cursor: pointer;
-    color: #444746;
+    color: #6b7280;
   }
   .new-chat-btn {
-    display: inline-flex;
+    display: flex;
     align-items: center;
-    gap: 10px;
-    padding: 11px 16px;
-    background: #dde3ea;
-    border-radius: 999px;
-    color: #1f1f1f;
+    justify-content: center;
+    gap: 8px;
+    width: 100%;
+    padding: 10px 14px;
+    background: #ffffff;
+    border: 1px solid #e5e7eb;
+    border-radius: 10px;
+    color: #374151;
     font-size: 14px;
     font-weight: 500;
     text-decoration: none;
     margin-bottom: 22px;
-    width: fit-content;
-    transition: background 0.15s ease;
   }
-  .new-chat-btn:hover { background: #d0d7de; }
+  .new-chat-btn:hover { background: #f1f5f9; }
   .section-lbl {
     font-size: 12px;
     font-weight: 600;
-    color: #444746;
+    color: #6b7280;
     margin-bottom: 10px;
-    padding-left: 10px;
+    padding-left: 4px;
   }
   .recent-item {
     display: block;
     padding: 9px 14px;
     border-radius: 999px;
     font-size: 13.5px;
-    color: #1f1f1f;
+    color: #374151;
     text-decoration: none;
-    margin-bottom: 4px;
+    margin-bottom: 6px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
   }
   .recent-item.active {
-    background: #d3e3fd;
-    color: #041e49;
+    background: #eef2ff;
+    color: #1e293b;
     font-weight: 600;
   }
   .recent-row {
@@ -226,13 +227,13 @@ TPL = """<!DOCTYPE html>
     align-items: center;
     justify-content: space-between;
     gap: 6px;
-    padding: 7px 14px;
+    padding: 7px 12px;
     border-radius: 999px;
     font-size: 13.5px;
-    color: #1f1f1f;
-    margin-bottom: 4px;
+    color: #374151;
+    margin-bottom: 6px;
   }
-  .recent-row:hover { background: #e3e8ef; }
+  .recent-row:hover { background: #f1f5f9; }
   .recent-title {
     white-space: nowrap;
     overflow: hidden;
@@ -242,7 +243,7 @@ TPL = """<!DOCTYPE html>
   .del-btn {
     background: none;
     border: none;
-    color: #5f6368;
+    color: #9ca3af;
     font-size: 13px;
     cursor: pointer;
     padding: 2px 6px;
@@ -250,45 +251,45 @@ TPL = """<!DOCTYPE html>
     line-height: 1;
   }
   .del-btn:hover {
-    background: #fce8e6;
-    color: #c5221f;
+    background: #fee2e2;
+    color: #dc2626;
   }
   .sidebar-bottom {
-    border-top: 1px solid #dde3ea;
+    border-top: 1px solid #e5e7eb;
     padding-top: 14px;
     display: flex;
     flex-direction: column;
-    gap: 10px;
+    gap: 12px;
   }
   .export-btn {
     display: flex;
     align-items: center;
     justify-content: center;
-    gap: 8px;
+    gap: 6px;
     width: 100%;
     padding: 9px 12px;
     background: #ffffff;
-    border: 1px solid #dadce0;
-    border-radius: 999px;
-    color: #1f1f1f;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+    color: #374151;
     font-size: 13px;
     font-weight: 500;
     text-decoration: none;
   }
-  .export-btn:hover { background: #f8fafd; }
   .profile-box {
     display: flex;
     align-items: center;
     gap: 10px;
     padding: 8px 10px;
     background: #ffffff;
-    border-radius: 16px;
+    border: 1px solid #e5e7eb;
+    border-radius: 12px;
   }
   .avatar {
     width: 34px;
     height: 34px;
     border-radius: 50%;
-    background: linear-gradient(135deg, #1a73e8, #9b72cb);
+    background: #2563eb;
     color: #fff;
     font-size: 12px;
     font-weight: 700;
@@ -298,8 +299,8 @@ TPL = """<!DOCTYPE html>
     flex-shrink: 0;
   }
   .profile-info { overflow: hidden; }
-  .profile-name { font-size: 13px; font-weight: 600; color: #1f1f1f; }
-  .profile-email { font-size: 11px; color: #5f6368; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .profile-name { font-size: 13px; font-weight: 700; color: #111827; }
+  .profile-email { font-size: 11px; color: #6b7280; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
   /* Main Area */
   .main {
@@ -307,42 +308,24 @@ TPL = """<!DOCTYPE html>
     display: flex;
     flex-direction: column;
     align-items: center;
-    padding: 16px 24px 22px;
+    padding: 16px 20px 24px;
     width: 100%;
-    background: #ffffff;
   }
-  .top-header {
+  .mobile-bar {
+    display: none;
     width: 100%;
-    max-width: 820px;
-    display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 4px 0 12px;
-  }
-  .top-brand {
-    font-size: 18px;
-    font-weight: 600;
-    color: #444746;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .gemini-spark {
-    background: linear-gradient(135deg, #4285f4, #9b72cb, #d96570);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    font-size: 20px;
+    margin-bottom: 12px;
   }
   .menu-btn {
-    display: none;
-    background: #f0f4f9;
-    border: none;
-    border-radius: 50%;
-    width: 38px;
-    height: 38px;
-    font-size: 17px;
+    background: #f8fafc;
+    border: 1px solid #e5e7eb;
+    border-radius: 8px;
+    padding: 7px 12px;
+    font-size: 16px;
     cursor: pointer;
-    color: #1f1f1f;
+    color: #111827;
   }
   .container {
     width: 100%;
@@ -352,155 +335,150 @@ TPL = """<!DOCTYPE html>
     flex: 1;
   }
 
-  /* Gemini Greeting & Suggestion Chips */
-  .welcome-block {
-    padding: 28px 4px 18px;
-  }
-  .welcome-title {
-    font-size: 36px;
-    font-weight: 500;
-    line-height: 1.2;
-    letter-spacing: -0.5px;
-    background: linear-gradient(90deg, #4285f4 0%, #9b72cb 45%, #d96570 85%);
-    -webkit-background-clip: text;
-    -webkit-text-fill-color: transparent;
-    margin-bottom: 8px;
-  }
-  .welcome-sub {
-    font-size: 15px;
-    color: #5f6368;
+  /* Navy Hero Banner */
+  .hero-banner {
+    background: linear-gradient(135deg, #0b132b 0%, #111d3a 100%);
+    border-radius: 18px;
+    padding: 26px 28px;
+    color: #ffffff;
+    box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
     margin-bottom: 22px;
   }
-  .chip-row {
+  .hero-title {
+    font-size: 26px;
+    font-weight: 700;
+    color: #38bdf8;
     display: flex;
-    flex-wrap: wrap;
+    align-items: center;
     gap: 10px;
+    margin-bottom: 8px;
   }
-  .chip-btn {
-    background: #f0f4f9;
-    border: none;
-    border-radius: 16px;
-    padding: 11px 15px;
+  .hero-sub {
     font-size: 13.5px;
-    color: #1f1f1f;
-    cursor: pointer;
-    text-align: left;
-    transition: background 0.15s ease;
+    color: #cbd5e1;
+    line-height: 1.5;
   }
-  .chip-btn:hover { background: #e3e8ef; }
+  .divider {
+    height: 1px;
+    background: #f1f5f9;
+    margin-bottom: 20px;
+  }
 
   /* Chat Messages */
   .chat-feed {
     flex: 1;
     display: flex;
     flex-direction: column;
-    gap: 20px;
-    margin-bottom: 18px;
+    gap: 16px;
+    margin-bottom: 20px;
     overflow-y: auto;
   }
   .msg-row {
     display: flex;
     align-items: flex-start;
-    gap: 14px;
+    gap: 12px;
   }
   .msg-row.user { justify-content: flex-end; }
   .bot-icon {
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    background: #f0f4f9;
+    width: 30px;
+    height: 30px;
+    border-radius: 8px;
+    background: #fce7f3;
+    color: #db2777;
     display: flex;
     align-items: center;
     justify-content: center;
-    font-size: 16px;
+    font-size: 15px;
     flex-shrink: 0;
     margin-top: 2px;
   }
   .bubble {
-    font-size: 15px;
-    line-height: 1.65;
-    color: #1f1f1f;
+    font-size: 14.5px;
+    line-height: 1.6;
+    color: #1f2937;
     max-width: 88%;
     word-wrap: break-word;
   }
   .msg-row.user .bubble {
-    background: #f0f4f9;
-    padding: 11px 18px;
-    border-radius: 20px 20px 6px 20px;
-    color: #1f1f1f;
+    background: #f1f5f9;
+    padding: 10px 16px;
+    border-radius: 16px;
+    color: #111827;
     white-space: pre-wrap;
   }
-  .md-body p { margin-bottom: 10px; }
+  .md-body p { margin-bottom: 8px; }
   .md-body p:last-child { margin-bottom: 0; }
-  .md-body ul, .md-body ol { padding-left: 22px; margin-bottom: 10px; }
-  .md-body li { margin-bottom: 5px; }
+  .md-body ul, .md-body ol { padding-left: 20px; margin-bottom: 8px; }
+  .md-body li { margin-bottom: 4px; }
   .md-body pre {
-    background: #f0f4f9;
-    color: #1f1f1f;
-    border: 1px solid #e0e6ed;
-    padding: 14px 16px;
-    border-radius: 14px;
+    background: #0f172a;
+    color: #e2e8f0;
+    padding: 12px 14px;
+    border-radius: 10px;
     overflow-x: auto;
-    margin: 12px 0;
-    font-size: 13.5px;
-    line-height: 1.55;
+    margin: 10px 0;
+    font-size: 13px;
+    line-height: 1.5;
   }
   .md-body code {
     font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    background: #f0f4f9;
-    padding: 2px 6px;
-    border-radius: 6px;
+    background: #f1f5f9;
+    padding: 2px 5px;
+    border-radius: 5px;
     font-size: 13px;
   }
   .md-body pre code {
     background: transparent;
     padding: 0;
+    color: inherit;
   }
   .gen-img-box {
-    margin-top: 12px;
-    background: #f0f4f9;
-    border-radius: 18px;
+    margin-top: 10px;
+    background: #f8fafc;
+    border: 1px solid #e5e7eb;
+    border-radius: 14px;
     padding: 12px;
     max-width: 480px;
   }
   .gen-img-box img {
     width: 100%;
-    border-radius: 12px;
+    border-radius: 10px;
     display: block;
   }
   .img-status {
     font-size: 12.5px;
-    color: #444746;
-    margin-top: 8px;
+    color: #4b5563;
+    margin-top: 6px;
   }
   .retry-btn {
     margin-top: 8px;
-    padding: 7px 14px;
-    border-radius: 999px;
-    border: none;
-    background: #d3e3fd;
-    color: #041e49;
+    padding: 6px 12px;
+    border-radius: 8px;
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #1e293b;
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
   }
-  .retry-btn:hover { background: #c2d7fb; }
+  .retry-btn:hover { background: #f1f5f9; }
 
-  /* Gemini Floating Pill Input Container */
+  /* Pill Input Bar + Inside Mic + Plus Popover + File Chip */
   .input-wrap {
     position: relative;
     margin-top: auto;
-    padding-top: 6px;
+    padding-top: 8px;
   }
   .file-chip {
     display: none;
     align-items: center;
     gap: 8px;
-    background: #e8f0fe;
-    color: #1967d2;
+    background: #eff6ff;
+    border: 1px solid #bfdbfe;
+    color: #1d4ed8;
     font-size: 12.5px;
     font-weight: 500;
-    padding: 6px 14px;
+    padding: 6px 12px;
     border-radius: 999px;
     margin-bottom: 8px;
     width: fit-content;
@@ -509,7 +487,7 @@ TPL = """<!DOCTYPE html>
   .file-chip button {
     background: none;
     border: none;
-    color: #1967d2;
+    color: #1d4ed8;
     font-weight: 700;
     cursor: pointer;
     font-size: 13px;
@@ -517,13 +495,14 @@ TPL = """<!DOCTYPE html>
   .plus-menu {
     display: none;
     position: absolute;
-    bottom: 66px;
-    left: 6px;
+    bottom: 54px;
+    left: 0;
     background: #ffffff;
-    border-radius: 20px;
-    box-shadow: 0 8px 28px rgba(31, 31, 31, 0.14);
-    padding: 8px;
-    width: 275px;
+    border: 1px solid #e5e7eb;
+    border-radius: 14px;
+    box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
+    padding: 6px;
+    width: 265px;
     z-index: 80;
   }
   .plus-menu.open { display: flex; flex-direction: column; gap: 2px; }
@@ -532,93 +511,98 @@ TPL = """<!DOCTYPE html>
     align-items: center;
     gap: 10px;
     width: 100%;
-    padding: 10px 14px;
+    padding: 9px 12px;
     border: none;
     background: transparent;
-    border-radius: 12px;
+    border-radius: 10px;
     font-size: 13.5px;
-    color: #1f1f1f;
+    color: #1f2937;
     text-align: left;
     cursor: pointer;
   }
-  .plus-item:hover { background: #f0f4f9; }
-  .gemini-bar {
+  .plus-item:hover { background: #f1f5f9; }
+  .input-bar {
     display: flex;
     align-items: center;
-    gap: 8px;
-    background: #f0f4f9;
-    border-radius: 28px;
-    padding: 8px 12px 8px 10px;
-    transition: background 0.15s ease, box-shadow 0.15s ease;
-  }
-  .gemini-bar:focus-within {
-    background: #e9eef6;
-    box-shadow: 0 2px 10px rgba(31, 31, 31, 0.08);
+    gap: 10px;
   }
   .circle-btn {
-    width: 36px;
-    height: 36px;
+    width: 38px;
+    height: 38px;
     border-radius: 50%;
-    border: none;
-    background: transparent;
-    color: #444746;
-    font-size: 22px;
+    border: 1px solid #e5e7eb;
+    background: #ffffff;
+    color: #4b5563;
+    font-size: 20px;
     display: flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
     flex-shrink: 0;
   }
-  .circle-btn:hover { background: #dde3ea; color: #1f1f1f; }
+  .circle-btn:hover { background: #f8fafc; }
+  .pill-box {
+    flex: 1;
+    display: flex;
+    align-items: center;
+    border-radius: 999px;
+    border: 1px solid #e5e7eb;
+    background: #f8fafc;
+    padding: 2px 10px 2px 16px;
+  }
+  .pill-box:focus-within {
+    background: #ffffff;
+    border-color: #93c5fd;
+  }
   .pill-input {
     flex: 1;
-    padding: 8px 6px;
+    padding: 9px 6px;
     border: none;
     background: transparent;
-    font-size: 15px;
-    color: #1f1f1f;
+    font-size: 14.5px;
+    color: #111827;
     outline: none;
     min-width: 0;
   }
   .inside-mic-btn {
-    width: 36px;
-    height: 36px;
+    width: 32px;
+    height: 32px;
     border-radius: 50%;
     border: none;
     background: transparent;
-    color: #444746;
-    font-size: 17px;
+    color: #4b5563;
+    font-size: 16px;
     display: flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
     flex-shrink: 0;
   }
-  .inside-mic-btn:hover { background: #dde3ea; color: #1a73e8; }
+  .inside-mic-btn:hover { background: #eef2ff; color: #1d4ed8; }
   .inside-mic-btn.listening {
-    background: #fce8e6;
-    color: #c5221f;
+    background: #fee2e2;
+    color: #dc2626;
   }
   .send-circle {
-    width: 38px;
-    height: 38px;
+    width: 40px;
+    height: 40px;
     border-radius: 50%;
     border: none;
-    background: #1a73e8;
+    background: #2563eb;
     color: #ffffff;
-    font-size: 15px;
+    font-size: 16px;
     display: flex;
     align-items: center;
     justify-content: center;
     cursor: pointer;
     flex-shrink: 0;
+    box-shadow: 0 4px 10px rgba(37, 99, 235, 0.25);
   }
-  .send-circle:hover { background: #1557b0; }
   .overlay {
     display: none;
     position: fixed;
     inset: 0;
-    background: rgba(0, 0, 0, 0.3);
+    background: rgba(0, 0, 0, 0.35);
     z-index: 90;
   }
 
@@ -633,9 +617,11 @@ TPL = """<!DOCTYPE html>
     .sidebar.open { transform: translateX(0); }
     .overlay.open { display: block; }
     .close-sidebar { display: block; }
-    .menu-btn { display: flex; align-items: center; justify-content: center; }
-    .main { padding: 12px 14px 16px; }
-    .welcome-title { font-size: 28px; }
+    .mobile-bar { display: flex; }
+    .main { padding: 12px 14px 18px; }
+    .hero-banner { padding: 20px 18px; border-radius: 16px; }
+    .hero-title { font-size: 21px; }
+    .hero-sub { font-size: 12.5px; }
   }
 </style>
 </head>
@@ -646,10 +632,10 @@ TPL = """<!DOCTYPE html>
 <aside id="sidebar" class="sidebar">
   <div>
     <div class="brand-row">
-      <div class="brand-title"><span class="gemini-spark">✦</span> QueryMind</div>
+      <div class="brand-title">✦ QueryMind AI</div>
       <button type="button" class="close-sidebar" onclick="toggleSidebar()">✕</button>
     </div>
-    <a href="/new" class="new-chat-btn">＋ New chat</a>
+    <a href="/new" class="new-chat-btn">📝 New chat</a>
 
     <div class="section-lbl">Recent</div>
     <a href="/new" class="recent-item active">New Chat</a>
@@ -664,7 +650,7 @@ TPL = """<!DOCTYPE html>
   </div>
 
   <div class="sidebar-bottom">
-    <a href="/export" class="export-btn">⬇ Export Chat (.md)</a>
+    <a href="/export" class="export-btn">📥 Export Chat (.md)</a>
     <div class="profile-box">
       <div class="avatar">SK</div>
       <div class="profile-info">
@@ -676,26 +662,25 @@ TPL = """<!DOCTYPE html>
 </aside>
 
 <main class="main">
-  <div class="top-header">
-    <div style="display:flex;align-items:center;gap:10px;">
-      <button type="button" class="menu-btn" onclick="toggleSidebar()">☰</button>
-      <div class="top-brand"><span class="gemini-spark">✦</span> QueryMind AI</div>
-    </div>
-    <a href="/new" style="text-decoration:none;font-size:13.5px;color:#1a73e8;font-weight:500;">+ New chat</a>
+  <div class="mobile-bar">
+    <button type="button" class="menu-btn" onclick="toggleSidebar()">☰</button>
+    <span style="font-weight:700;font-size:15px;color:#111827;">✦ QueryMind AI</span>
+    <a href="/new" style="text-decoration:none;font-size:13px;color:#2563eb;font-weight:600;">+ New</a>
   </div>
 
   <div class="container">
+    <div class="hero-banner">
+      <div class="hero-title">🧠 QueryMind AI</div>
+      <div class="hero-sub">Groq LLM • Direct Answers • Docs (PDF/DOCX/PPTX/IMG/TXT) • Disease Check • Images</div>
+    </div>
+
+    <div class="divider"></div>
+
     <div class="chat-feed" id="chatFeed">
       {% if not messages %}
-      <div class="welcome-block">
-        <div class="welcome-title">Hello, Siva</div>
-        <div class="welcome-sub">How can I help you today?</div>
-        <div class="chip-row">
-          <button type="button" class="chip-btn" onclick="selectTool('Write Python code for a simple Flask route')">💻 Write Python Flask route</button>
-          <button type="button" class="chip-btn" onclick="selectTool('Disease prediction check: I have fever, cough, and body ache for 2 days. Possible conditions and precautions?')">🩺 Disease prediction check</button>
-          <button type="button" class="chip-btn" onclick="selectTool('Good evening image with glowing sunset sky over calm water')">🎨 Generate an image</button>
-          <button type="button" class="chip-btn" onclick="selectTool('current time and date')">🕒 Current IST time &amp; date</button>
-        </div>
+      <div class="msg-row">
+        <div class="bot-icon">🧠</div>
+        <div class="bubble md-body">Hi! This is <strong>QueryMind AI</strong>. Ask me anything.</div>
       </div>
       {% endif %}
 
@@ -706,13 +691,13 @@ TPL = """<!DOCTYPE html>
         </div>
         {% else %}
         <div class="msg-row">
-          <div class="bot-icon"><span class="gemini-spark">✦</span></div>
+          <div class="bot-icon">🧠</div>
           <div class="bubble">
             <div class="md-body raw-md">{{ m.text }}</div>
 
             {% if m.img_prompt %}
             <div class="gen-img-box" data-prompt="{{ m.img_prompt }}" data-seed="{{ m.img_seed }}">
-              <div class="img-status">Generating AI image...</div>
+              <div class="img-status">Processing visual request...</div>
             </div>
             {% endif %}
           </div>
@@ -730,16 +715,18 @@ TPL = """<!DOCTYPE html>
       <div id="plusMenu" class="plus-menu">
         <button type="button" class="plus-item" onclick="triggerFileUpload()">📎 Upload File (PDF/DOCX/PPTX/PNG/JPG/TXT)</button>
         <button type="button" class="plus-item" onclick="selectTool('Disease prediction check: I have fever, cough, and body ache for 2 days. Possible conditions and precautions?')">🩺 Disease Prediction</button>
-        <button type="button" class="plus-item" onclick="selectTool('Good evening image with glowing sunset sky over calm water')">🎨 Generate Image</button>
+        <button type="button" class="plus-item" onclick="selectTool('Good evening image with glowing sunset sky over calm water')">🖼️ Generate Image</button>
         <button type="button" class="plus-item" onclick="selectTool('Write Python code for a simple Flask route')">💻 Write Code</button>
         <button type="button" class="plus-item" onclick="selectTool('current time and date')">🕒 Current Time &amp; Date</button>
       </div>
 
-      <form class="gemini-bar" method="POST" action="/" enctype="multipart/form-data">
+      <form class="input-bar" method="POST" action="/" enctype="multipart/form-data">
         <input id="fileInput" type="file" name="upload_file" accept=".pdf,.docx,.pptx,.txt,.png,.jpg,.jpeg,application/pdf,image/*" style="display:none;" onchange="onFileSelected()">
-        <button type="button" class="circle-btn" onclick="togglePlusMenu(event)" title="Add files &amp; tools">＋</button>
-        <input id="promptInput" class="pill-input" type="text" name="prompt" placeholder="Ask QueryMind" autofocus>
-        <button type="button" id="micBtn" class="inside-mic-btn" onclick="toggleVoiceInput()" title="Use microphone">🎙️</button>
+        <button type="button" class="circle-btn" onclick="togglePlusMenu(event)" title="Tools & Upload">+</button>
+        <div class="pill-box">
+          <input id="promptInput" class="pill-input" type="text" name="prompt" placeholder="Ask QueryMind AI..." autofocus>
+          <button type="button" id="micBtn" class="inside-mic-btn" onclick="toggleVoiceInput()" title="Voice Input">🎙️</button>
+        </div>
         <button type="submit" class="send-circle" title="Send">➤</button>
       </form>
     </div>
@@ -780,12 +767,12 @@ TPL = """<!DOCTYPE html>
     recognition.onerror = () => {
       isListening = false;
       btn.classList.remove('listening');
-      inp.placeholder = 'Ask QueryMind';
+      inp.placeholder = 'Ask QueryMind AI...';
     };
     recognition.onend = () => {
       isListening = false;
       btn.classList.remove('listening');
-      inp.placeholder = 'Ask QueryMind';
+      inp.placeholder = 'Ask QueryMind AI...';
     };
     recognition.start();
   }
@@ -836,7 +823,7 @@ TPL = """<!DOCTYPE html>
   async function loadGeneratedBox(box) {
     const prompt = box.getAttribute('data-prompt');
     const seed = box.getAttribute('data-seed') || String(Math.floor(Math.random() * 999999));
-    box.innerHTML = '<div class="img-status">✦ Generating AI image...</div>';
+    box.innerHTML = '<div class="img-status">⏳ Checking image generator...</div>';
     try {
       const res = await fetch('/api/image', {
         method: 'POST',
@@ -851,14 +838,12 @@ TPL = """<!DOCTYPE html>
         `;
       } else {
         box.innerHTML = `
-          <div class="img-status">ℹ️ ${data.reason || 'AI image generation unavailable.'}</div>
-          <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
+          <div class="img-status">ℹ️ ${data.reason || 'Visual prompt ready.'}</div>
         `;
       }
     } catch (err) {
       box.innerHTML = `
-        <div class="img-status">⚠️ Network error while loading image.</div>
-        <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
+        <div class="img-status">⚠️ Network error while checking image generator.</div>
       `;
     }
   }
