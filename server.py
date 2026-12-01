@@ -34,6 +34,18 @@ IST = timezone(timedelta(hours=5, minutes=30))
 ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
 _MODEL_CACHE = {"models": [], "ts": 0.0}
 
+UNUSUAL_KEYWORDS = {
+    "sunglasses", "glasses", "eyewear", "spectacles", "lottery", "casino", "betting",
+    "logo", "brand", "emblem", "badge", "icon", "vector", "clipart", "illustration",
+    "cartoon", "anime", "meme", "funny", "screenshot", "diagram", "chart", "graph",
+    "map", "poster", "flyer", "banner", "template", "mockup", "product", "shop",
+    "store", "amazon", "flipkart", "ebay", "walmart", "car", "cars", "bike", "motorcycle",
+    "opel", "skoda", "jaguar", "honda", "toyota", "bmw", "audi", "mercedes", "ford",
+    "trademark", "symbol", "font", "typography", "qr", "barcode", "passport", "invoice"
+}
+
+ALLOWED_PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".webp")
+
 
 def get_current_ist_str() -> str:
     now_ist = datetime.now(IST)
@@ -112,6 +124,48 @@ def _build_overlay_label(query: str, title: str) -> str:
     return (title or "Photo")[:32]
 
 
+def _extract_subject_words(query: str) -> list[str]:
+    cleaned = re.sub(
+        r"\b(image|images|photo|photos|picture|pictures|wallpaper|wallpapers|draw|pic|pics|show|me|please|with|and|a|an|the|for|of|in|good)\b",
+        " ",
+        query.lower(),
+    )
+    tokens = re.findall(r"[a-z]{3,}", cleaned)
+    return list(dict.fromkeys(tokens))
+
+
+def _is_unusual_image(img_url: str, title: str, query: str) -> bool:
+    if not img_url.startswith(("http://", "https://")):
+        return True
+    parsed = urllib.parse.urlparse(img_url)
+    path_low = parsed.path.lower()
+
+    if not any(path_low.endswith(ext) for ext in ALLOWED_PHOTO_EXTS):
+        return True
+
+    combined = re.sub(r"[_\-/]+", " ", f"{path_low} {title.lower()}")
+    words = set(re.findall(r"[a-z0-9]+", combined))
+    q_low = query.lower()
+
+    for bad in UNUSUAL_KEYWORDS:
+        if bad in words and bad not in q_low:
+            return True
+
+    subj_words = _extract_subject_words(query)
+    if subj_words:
+        relevant_pool = set(subj_words)
+        if "evening" in subj_words:
+            relevant_pool.update({"sunset", "dusk", "twilight", "sky", "lake", "clouds", "horizon", "warm"})
+        if "flowers" in subj_words or "flower" in subj_words:
+            relevant_pool.update({"flower", "flowers", "blossom", "petal", "rose", "lotus", "garden"})
+        if "coffee" in subj_words:
+            relevant_pool.update({"coffee", "cup", "mug", "espresso", "latte", "cafe"})
+        if not any(rw in words for rw in relevant_pool):
+            return True
+
+    return False
+
+
 def _extract_clean_queries(query: str) -> list[str]:
     q_low = query.lower().strip()
     cleaned = re.sub(
@@ -128,23 +182,22 @@ def _extract_clean_queries(query: str) -> list[str]:
                 queries.append(term)
     if cleaned and cleaned not in queries:
         queries.insert(0, cleaned)
-    for w in cleaned.split():
-        if len(w) >= 3 and w != "good" and w not in queries:
+    for w in _extract_subject_words(query):
+        if w not in queries:
             queries.append(w)
     if not queries:
         queries.append("sunset")
     return queries[:4]
 
 
-def _search_openverse(term: str, overlay: str, seen_urls: set[str], limit: int = 4) -> list[dict]:
+def _search_openverse(term: str, overlay: str, query: str, seen_urls: set[str], limit: int = 4) -> list[dict]:
     out: list[dict] = []
-    junk_tokens = ("logo", "brand", "emblem", "icon", "clipart", "vector", "sunglasses", "lottery")
     try:
         resp = requests.get(
             "https://api.openverse.org/v1/images/",
             params={
                 "q": term,
-                "page_size": str(limit * 3),
+                "page_size": "24",
                 "page": str(random.randint(1, 3)),
             },
             headers={"User-Agent": "QueryMindAI/1.0"},
@@ -157,8 +210,7 @@ def _search_openverse(term: str, overlay: str, seen_urls: set[str], limit: int =
                 title = (item.get("title") or term).strip()
                 if not img_url or img_url in seen_urls:
                     continue
-                low_all = f"{urllib.parse.urlparse(img_url).path.lower()} {title.lower()}"
-                if low_all.endswith((".svg", ".gif")) or any(jt in low_all for jt in junk_tokens):
+                if _is_unusual_image(img_url, title, query):
                     continue
                 seen_urls.add(img_url)
                 out.append({
@@ -173,11 +225,9 @@ def _search_openverse(term: str, overlay: str, seen_urls: set[str], limit: int =
     return out
 
 
-def _search_commons(term: str, overlay: str, seen_urls: set[str], limit: int = 4) -> list[dict]:
+def _search_commons(term: str, overlay: str, query: str, seen_urls: set[str], limit: int = 4) -> list[dict]:
     out: list[dict] = []
     headers = {"User-Agent": "QueryMindAI/1.0 (https://querymind-ai-h8i1.onrender.com)"}
-    blocked_exts = (".svg", ".tif", ".tiff", ".pdf", ".ogg", ".ogv", ".webm", ".wav", ".mp3", ".flac", ".djvu", ".gif")
-    junk_tokens = ("sunglasses", "glasses", "lottery", "logo", "brand", "emblem", "icon", "clipart", "vector")
     try:
         resp = requests.get(
             "https://commons.wikimedia.org/w/api.php",
@@ -186,7 +236,7 @@ def _search_commons(term: str, overlay: str, seen_urls: set[str], limit: int = 4
                 "generator": "search",
                 "gsrsearch": term,
                 "gsrnamespace": "6",
-                "gsrlimit": "16",
+                "gsrlimit": "20",
                 "prop": "imageinfo",
                 "iiprop": "url",
                 "iiurlwidth": "640",
@@ -207,10 +257,7 @@ def _search_commons(term: str, overlay: str, seen_urls: set[str], limit: int = 4
                 img_url = (info.get("thumburl") or info.get("url") or "").strip()
                 if not img_url or img_url in seen_urls:
                     continue
-                low_path = urllib.parse.urlparse(img_url).path.lower()
-                if any(low_path.endswith(ext) for ext in blocked_exts):
-                    continue
-                if any(jt in f"{low_path} {clean_title.lower()}" for jt in junk_tokens):
+                if _is_unusual_image(img_url, clean_title, query):
                     continue
                 seen_urls.add(img_url)
                 out.append({
@@ -234,9 +281,9 @@ def search_real_images(query: str, limit: int = 12) -> list[dict]:
     for term in search_queries:
         if len(images_out) >= limit:
             break
-        images_out.extend(_search_openverse(term, overlay, seen_urls, limit=3))
+        images_out.extend(_search_openverse(term, overlay, query, seen_urls, limit=3))
         if len(images_out) < limit:
-            images_out.extend(_search_commons(term, overlay, seen_urls, limit=3))
+            images_out.extend(_search_commons(term, overlay, query, seen_urls, limit=3))
 
     random.shuffle(images_out)
     return images_out[:limit]
@@ -1295,7 +1342,7 @@ def home():
                 else:
                     messages.append({
                         "role": "assistant",
-                        "text": f"No matching images found right now for **{q}**.",
+                        "text": f"No clean matching images found right now for **{q}**.",
                     })
             else:
                 ist_now = get_current_ist_str()
