@@ -42,7 +42,9 @@ UNUSUAL_KEYWORDS = {
     "map", "poster", "flyer", "banner", "template", "mockup", "product", "shop",
     "store", "amazon", "flipkart", "ebay", "walmart", "car", "cars", "bike", "motorcycle",
     "opel", "skoda", "jaguar", "honda", "toyota", "bmw", "audi", "mercedes", "ford",
-    "trademark", "symbol", "font", "typography", "qr", "barcode", "passport", "invoice"
+    "trademark", "symbol", "font", "typography", "qr", "barcode", "passport", "invoice",
+    "page", "pages", "book", "books", "text", "scan", "scanned", "manuscript", "document",
+    "paper", "cover", "wood", "wooden", "texture", "wall", "abstract", "blur", "blank"
 }
 
 
@@ -256,6 +258,10 @@ def _search_openverse(term: str, overlay: str, query: str, seen_urls: set[str], 
         if resp.status_code == 200:
             results = resp.json().get("results") or []
             for item in results:
+                width = item.get("width") or 0
+                height = item.get("height") or 0
+                if (width and width < 300) or (height and height < 200):
+                    continue
                 img_url = (item.get("url") or item.get("thumbnail") or "").strip()
                 title = (item.get("title") or term).strip()
                 if not img_url or img_url in seen_urls:
