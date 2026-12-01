@@ -121,53 +121,82 @@ def _extract_clean_queries(query: str) -> list[str]:
     )
     cleaned = re.sub(r"\s+", " ", cleaned).strip()
     queries: list[str] = []
-    if cleaned:
-        queries.append(cleaned)
-    words = [w for w in cleaned.split() if len(w) >= 3 and w != "good"]
-    for w in words[:3]:
-        if w not in queries:
+
+    if "evening" in q_low:
+        for term in ["sunset coffee evening", "evening flowers sunset", "golden sunset lake", "evening sky clouds"]:
+            if term not in queries:
+                queries.append(term)
+    if cleaned and cleaned not in queries:
+        queries.insert(0, cleaned)
+    for w in cleaned.split():
+        if len(w) >= 3 and w != "good" and w not in queries:
             queries.append(w)
-    if "evening" in q_low and "sunset" not in queries:
-        queries.append("sunset")
     if not queries:
         queries.append("sunset")
-    return queries[:3]
+    return queries[:4]
 
 
-def search_real_images(query: str, limit: int = 8) -> list[dict]:
-    search_queries = _extract_clean_queries(query)
-    overlay = _build_overlay_label(query, query)
+def _search_openverse(term: str, overlay: str, seen_urls: set[str], limit: int = 4) -> list[dict]:
+    out: list[dict] = []
+    junk_tokens = ("logo", "brand", "emblem", "icon", "clipart", "vector", "sunglasses", "lottery")
+    try:
+        resp = requests.get(
+            "https://api.openverse.org/v1/images/",
+            params={
+                "q": term,
+                "page_size": str(limit * 3),
+                "page": str(random.randint(1, 3)),
+            },
+            headers={"User-Agent": "QueryMindAI/1.0"},
+            timeout=7,
+        )
+        if resp.status_code == 200:
+            results = resp.json().get("results") or []
+            for item in results:
+                img_url = (item.get("url") or item.get("thumbnail") or "").strip()
+                title = (item.get("title") or term).strip()
+                if not img_url or img_url in seen_urls:
+                    continue
+                low_all = f"{urllib.parse.urlparse(img_url).path.lower()} {title.lower()}"
+                if low_all.endswith((".svg", ".gif")) or any(jt in low_all for jt in junk_tokens):
+                    continue
+                seen_urls.add(img_url)
+                out.append({
+                    "title": title[:60],
+                    "overlay_text": overlay,
+                    "img_url": img_url,
+                })
+                if len(out) >= limit:
+                    break
+    except Exception:
+        pass
+    return out
+
+
+def _search_commons(term: str, overlay: str, seen_urls: set[str], limit: int = 4) -> list[dict]:
+    out: list[dict] = []
     headers = {"User-Agent": "QueryMindAI/1.0 (https://querymind-ai-h8i1.onrender.com)"}
     blocked_exts = (".svg", ".tif", ".tiff", ".pdf", ".ogg", ".ogv", ".webm", ".wav", ".mp3", ".flac", ".djvu", ".gif")
     junk_tokens = ("sunglasses", "glasses", "lottery", "logo", "brand", "emblem", "icon", "clipart", "vector")
-
-    images_out: list[dict] = []
-    seen_urls: set[str] = set()
-
-    for term in search_queries:
-        if len(images_out) >= limit:
-            break
-        try:
-            resp = requests.get(
-                "https://commons.wikimedia.org/w/api.php",
-                params={
-                    "action": "query",
-                    "generator": "search",
-                    "gsrsearch": term,
-                    "gsrnamespace": "6",
-                    "gsrlimit": 16,
-                    "prop": "imageinfo",
-                    "iiprop": "url",
-                    "iiurlwidth": 640,
-                    "format": "json",
-                },
-                headers=headers,
-                timeout=8,
-            )
-            if resp.status_code != 200:
-                continue
+    try:
+        resp = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": term,
+                "gsrnamespace": "6",
+                "gsrlimit": "16",
+                "prop": "imageinfo",
+                "iiprop": "url",
+                "iiurlwidth": "640",
+                "format": "json",
+            },
+            headers=headers,
+            timeout=7,
+        )
+        if resp.status_code == 200:
             pages = (resp.json().get("query") or {}).get("pages") or {}
-            items: list[dict] = []
             for page in pages.values():
                 raw_title = (page.get("title") or "").replace("File:", "")
                 clean_title = os.path.splitext(raw_title)[0].replace("_", " ").strip()
@@ -181,20 +210,35 @@ def search_real_images(query: str, limit: int = 8) -> list[dict]:
                 low_path = urllib.parse.urlparse(img_url).path.lower()
                 if any(low_path.endswith(ext) for ext in blocked_exts):
                     continue
-                combined_check = f"{low_path} {clean_title.lower()}"
-                if any(jt in combined_check for jt in junk_tokens):
+                if any(jt in f"{low_path} {clean_title.lower()}" for jt in junk_tokens):
                     continue
                 seen_urls.add(img_url)
-                items.append({
-                    "title": clean_title or term,
+                out.append({
+                    "title": clean_title[:60] or term,
                     "overlay_text": overlay,
                     "img_url": img_url,
                 })
-            random.shuffle(items)
-            images_out.extend(items[:4])
-        except Exception:
-            pass
+                if len(out) >= limit:
+                    break
+    except Exception:
+        pass
+    return out
 
+
+def search_real_images(query: str, limit: int = 12) -> list[dict]:
+    search_queries = _extract_clean_queries(query)
+    overlay = _build_overlay_label(query, query)
+    images_out: list[dict] = []
+    seen_urls: set[str] = set()
+
+    for term in search_queries:
+        if len(images_out) >= limit:
+            break
+        images_out.extend(_search_openverse(term, overlay, seen_urls, limit=3))
+        if len(images_out) < limit:
+            images_out.extend(_search_commons(term, overlay, seen_urls, limit=3))
+
+    random.shuffle(images_out)
     return images_out[:limit]
 
 
@@ -549,11 +593,14 @@ TPL = """<!DOCTYPE html>
   .img-overlay {
     position: absolute;
     inset: auto 0 0 0;
-    padding: 24px 10px 8px;
-    background: linear-gradient(to top, rgba(15, 23, 42, 0.88), rgba(15, 23, 42, 0));
+    padding: 26px 10px 9px;
+    background: linear-gradient(to top, rgba(15, 23, 42, 0.9), rgba(15, 23, 42, 0));
     color: #ffffff;
-    font-size: 12.5px;
-    font-weight: 600;
+    font-family: Georgia, 'Times New Roman', serif;
+    font-style: italic;
+    font-size: 15px;
+    font-weight: 700;
+    text-shadow: 0 2px 6px rgba(0, 0, 0, 0.75);
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -1238,7 +1285,7 @@ def home():
                 tag = f"\n\n*[Disease Prediction & Triage • Model: {model_used}]*" if model_used else ""
                 messages.append({"role": "assistant", "text": f"{ans}{tag}"})
             elif is_img:
-                gallery = search_real_images(q, limit=8)
+                gallery = search_real_images(q, limit=12)
                 if gallery:
                     messages.append({
                         "role": "assistant",
