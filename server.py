@@ -174,36 +174,50 @@ def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
     return f"Groq Request Failed {last_err}", ""
 
 
-def _groq_image_plan(query: str) -> tuple[list[str], str]:
-    fallback_overlay = "Good Evening" if "evening" in query.lower() else query.strip().title()[:28]
-    cleaned_q = re.sub(
-        r"\b(image|images|photo|photos|picture|pictures|wallpaper|wallpapers|draw|pic|pics|show|me|please)\b",
+def _fallback_queries(query: str) -> tuple[list[str], str]:
+    cleaned = re.sub(
+        r"\b(image|images|photo|photos|picture|pictures|wallpaper|wallpapers|draw|pic|pics|show|me|please|with|and|a|an|the|for|of|in)\b",
         " ",
         query.lower(),
     )
-    cleaned_q = re.sub(r"\s+", " ", cleaned_q).strip() or query.strip()
-    fallback_queries = [cleaned_q, "sunset", "evening sky"]
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    words = [w for w in cleaned.split() if len(w) >= 2]
+    queries: list[str] = []
+    if cleaned:
+        queries.append(cleaned)
+    for w in words[:3]:
+        if w not in queries:
+            queries.append(w)
+    if not queries:
+        queries = [query.strip() or "nature"]
+    overlay = (cleaned or query.strip()).title()[:30]
+    return queries[:4], overlay
+
+
+def _groq_image_plan(query: str) -> tuple[list[str], str]:
+    fallback_qs, fallback_ov = _fallback_queries(query)
 
     sys_msg = (
-        "You are an image search assistant. Given a user image request, return ONLY valid JSON with keys: "
-        "'queries' (a list of 3 concise real-photo search phrases without words like 'images' or 'photos') "
-        "and 'overlay' (a short 1-4 word title/greeting label to show on the image)."
+        "You help search real photographs for any user topic. Return ONLY valid JSON with keys: "
+        "'queries' (a list of up to 4 concise real-photo search phrases tailored to the user's topic, "
+        "without filler words like 'images' or 'photos') "
+        "and 'overlay' (a short 1-4 word title/label to display over the images)."
     )
     raw_reply, model_used = call_groq(sys_msg, query)
     if not model_used:
-        return fallback_queries, fallback_overlay
+        return fallback_qs, fallback_ov
 
     try:
         json_match = re.search(r"\{.*\}", raw_reply, re.DOTALL)
         parsed = json.loads(json_match.group(0) if json_match else raw_reply)
-        qs = [str(x).strip() for x in (parsed.get("queries") or []) if str(x).strip()][:3]
+        qs = [str(x).strip() for x in (parsed.get("queries") or []) if str(x).strip()][:4]
         ov = str(parsed.get("overlay") or "").strip()[:32]
         if qs:
-            return qs, (ov or fallback_overlay)
+            return qs, (ov or fallback_ov)
     except Exception:
         pass
 
-    return fallback_queries, fallback_overlay
+    return fallback_qs, fallback_ov
 
 
 def _is_unusual_image(img_url: str, title: str, query: str) -> bool:
@@ -629,26 +643,6 @@ TPL = """<!DOCTYPE html>
     color: inherit;
   }
 
-  /* Quick Filter Chips */
-  .tag-pills {
-    display: flex;
-    flex-wrap: wrap;
-    gap: 7px;
-    margin-top: 8px;
-    margin-bottom: 10px;
-  }
-  .tag-pill {
-    background: #f1f5f9;
-    border: 1px solid #e2e8f0;
-    color: #1e293b;
-    border-radius: 999px;
-    padding: 5px 12px;
-    font-size: 12px;
-    font-weight: 500;
-    cursor: pointer;
-  }
-  .tag-pill:hover { background: #e2e8f0; }
-
   /* Image Grid + Overlay Text */
   .img-gallery {
     display: grid;
@@ -983,13 +977,6 @@ TPL = """<!DOCTYPE html>
             {% endif %}
 
             {% if m.gallery %}
-            <div class="tag-pills">
-              <button type="button" class="tag-pill" onclick="submitQuickQuery('good evening images with flowers')">Flowers</button>
-              <button type="button" class="tag-pill" onclick="submitQuickQuery('good evening images with coffee')">Coffee</button>
-              <button type="button" class="tag-pill" onclick="submitQuickQuery('good evening sunset images')">Sunset</button>
-              <button type="button" class="tag-pill" onclick="submitQuickQuery('good evening sky images')">Sky</button>
-              <button type="button" class="tag-pill" onclick="submitQuickQuery('good evening greeting images')">Greetings</button>
-            </div>
             <div class="img-gallery">
               {% for g in m.gallery %}
               <div class="img-tile" onclick="openLightbox('{{ g.img_url }}', '{{ g.overlay_text }} — {{ g.title }}')">
@@ -1019,7 +1006,7 @@ TPL = """<!DOCTYPE html>
       <div id="plusMenu" class="plus-menu">
         <button type="button" class="plus-item" onclick="triggerFileUpload()">📎 Upload File (PDF/DOCX/PPTX/PNG/JPG/TXT)</button>
         <button type="button" class="plus-item" onclick="selectTool('Disease prediction check: I have fever, cough, and body ache for 2 days. Possible conditions and precautions?')">🩺 Disease Prediction</button>
-        <button type="button" class="plus-item" onclick="selectTool('good evening images')">🖼️ Good Evening Images</button>
+        <button type="button" class="plus-item" onclick="selectTool('sunset over ocean images')">🖼️ Search Images</button>
         <button type="button" class="plus-item" onclick="selectTool('Write Python code for a simple Flask route')">💻 Write Code</button>
         <button type="button" class="plus-item" onclick="selectTool('current time and date')">🕒 Current Time &amp; Date</button>
       </div>
@@ -1041,11 +1028,6 @@ TPL = """<!DOCTYPE html>
   let recognition = null;
   let isListening = false;
 
-  function submitQuickQuery(qText) {
-    const inp = document.getElementById('promptInput');
-    inp.value = qText;
-    document.getElementById('mainForm').submit();
-  }
   function openLightbox(url, caption) {
     document.getElementById('lightboxImg').src = url;
     document.getElementById('lightboxCaption').textContent = caption;
