@@ -1,4 +1,5 @@
 import base64
+import hashlib
 import io
 import json
 import os
@@ -30,7 +31,6 @@ app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-secret-key-2026")
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB upload limit
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-PEXELS_API_KEY = os.environ.get("PEXELS_API_KEY", "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
@@ -256,46 +256,26 @@ def _is_junk_photo_meta(text: str) -> bool:
     return any(bw in low for bw in BLOCKED_PHOTO_WORDS)
 
 
-def search_pexels_photos(query: str, limit: int = 8) -> tuple[list[dict], str, str]:
+def _direct_url_fallback(search_q: str, overlay: str, limit: int = 3) -> list[dict]:
+    digest = hashlib.md5(f"{search_q}-{random.randint(1, 999999)}".encode("utf-8")).hexdigest()[:10]
+    items: list[dict] = []
+    for i in range(limit):
+        seed_slug = urllib.parse.quote(f"{search_q}-{digest}-{i}")
+        u = f"https://picsum.photos/seed/{seed_slug}/800/500"
+        items.append({
+            "img_url": u,
+            "full_url": u,
+            "overlay_text": overlay,
+            "photographer": "Direct URL",
+            "alt": f"{overlay} {i + 1}",
+        })
+    return items[:limit]
+
+
+def search_direct_url_images(query: str, limit: int = 3) -> tuple[list[dict], str, str]:
+    limit = min(max(1, limit), 3)
     search_q, overlay = _plan_photo_search(query)
     photos_out: list[dict] = []
-
-    if PEXELS_API_KEY:
-        try:
-            resp = requests.get(
-                "https://api.pexels.com/v1/search",
-                headers={"Authorization": PEXELS_API_KEY},
-                params={
-                    "query": search_q,
-                    "per_page": str(max(limit, 12)),
-                    "page": str(random.randint(1, 2)),
-                },
-                timeout=10,
-            )
-            if resp.status_code == 200:
-                for p in (resp.json().get("photos") or []):
-                    alt_txt = p.get("alt") or search_q
-                    if _is_junk_photo_meta(alt_txt):
-                        continue
-                    src = p.get("src") or {}
-                    img_url = src.get("medium") or src.get("large") or src.get("original") or ""
-                    full_url = src.get("large2x") or src.get("large") or img_url
-                    if not img_url:
-                        continue
-                    photos_out.append({
-                        "img_url": img_url,
-                        "full_url": full_url,
-                        "overlay_text": overlay,
-                        "photographer": p.get("photographer") or "Pexels",
-                        "photo_page": p.get("url") or "https://www.pexels.com",
-                        "alt": alt_txt,
-                    })
-                    if len(photos_out) >= limit:
-                        break
-                if photos_out:
-                    return photos_out, overlay, "Pexels"
-        except Exception:
-            pass
 
     try:
         resp = requests.get(
@@ -305,7 +285,7 @@ def search_pexels_photos(query: str, limit: int = 8) -> tuple[list[dict], str, s
                 "generator": "search",
                 "gsrsearch": search_q,
                 "gsrnamespace": "6",
-                "gsrlimit": "18",
+                "gsrlimit": "12",
                 "prop": "imageinfo",
                 "iiprop": "url",
                 "iiurlwidth": "640",
@@ -321,15 +301,14 @@ def search_pexels_photos(query: str, limit: int = 8) -> tuple[list[dict], str, s
                 if _is_junk_photo_meta(title_txt):
                     continue
                 ii = (page.get("imageinfo") or [{}])[0]
-                u = ii.get("thumburl") or ii.get("url") or ""
+                u = (ii.get("thumburl") or ii.get("url") or "").strip()
                 if not u or u.lower().endswith((".svg", ".pdf", ".tif", ".tiff", ".ogg", ".webm")):
                     continue
                 photos_out.append({
                     "img_url": u,
-                    "full_url": ii.get("url") or u,
+                    "full_url": (ii.get("url") or u).strip(),
                     "overlay_text": overlay,
-                    "photographer": "Wikimedia Commons",
-                    "photo_page": "https://commons.wikimedia.org",
+                    "photographer": "Direct URL",
                     "alt": title_txt or search_q,
                 })
                 if len(photos_out) >= limit:
@@ -337,7 +316,11 @@ def search_pexels_photos(query: str, limit: int = 8) -> tuple[list[dict], str, s
     except Exception:
         pass
 
-    return photos_out, overlay, ("Pexels" if PEXELS_API_KEY else "Wikimedia Commons")
+    if len(photos_out) < limit:
+        needed = limit - len(photos_out)
+        photos_out.extend(_direct_url_fallback(search_q, overlay, limit=needed))
+
+    return photos_out[:limit], overlay, "Direct URL"
 
 
 TPL = """<!DOCTYPE html>
@@ -645,10 +628,10 @@ TPL = """<!DOCTYPE html>
     color: inherit;
   }
 
-  /* Photo Gallery + Overlay */
+  /* Direct URL Photo Gallery (3 images) */
   .img-gallery {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+    grid-template-columns: repeat(3, 1fr);
     gap: 10px;
     margin-top: 10px;
     width: 100%;
@@ -683,12 +666,6 @@ TPL = """<!DOCTYPE html>
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .pexels-credit {
-    margin-top: 8px;
-    font-size: 12px;
-    color: #6b7280;
-  }
-  .pexels-credit a { color: #2563eb; text-decoration: none; }
 
   /* Lightbox Modal */
   .lightbox {
@@ -986,8 +963,8 @@ TPL = """<!DOCTYPE html>
 
             {% if m.gallery %}
             <div class="img-gallery">
-              {% for g in m.gallery %}
-              <div class="img-tile" onclick="openLightbox('{{ g.full_url }}', '{{ g.overlay_text }} — Photo by {{ g.photographer }}')">
+              {% for g in m.gallery[:3] %}
+              <div class="img-tile" onclick="openLightbox('{{ g.full_url }}', '{{ g.overlay_text }}')">
                 <img
                   src="{{ g.img_url }}"
                   alt="{{ g.alt }}"
@@ -998,9 +975,6 @@ TPL = """<!DOCTYPE html>
               </div>
               {% endfor %}
             </div>
-            {% if m.source == 'Pexels' %}
-            <div class="pexels-credit">Photos provided by <a href="https://www.pexels.com" target="_blank" rel="noopener">Pexels</a></div>
-            {% endif %}
             {% endif %}
           </div>
         </div>
@@ -1150,8 +1124,8 @@ def api_image():
     q = (payload.get("prompt") or "").strip()
     if not q:
         return jsonify({"ok": False, "images": []}), 400
-    photos, overlay, source = search_pexels_photos(q, limit=8)
-    return jsonify({"ok": True, "images": photos, "overlay": overlay, "source": source})
+    photos, overlay, source = search_direct_url_images(q, limit=3)
+    return jsonify({"ok": True, "images": photos[:3], "overlay": overlay, "source": source})
 
 
 @app.route("/", methods=["GET", "POST"])
@@ -1247,12 +1221,12 @@ def home():
                 tag = f"\n\n*[Disease Prediction & Triage • Model: {model_used}]*" if model_used else ""
                 messages.append({"role": "assistant", "text": f"{ans}{tag}"})
             elif is_img:
-                gallery, overlay, source = search_pexels_photos(q, limit=8)
+                gallery, overlay, source = search_direct_url_images(q, limit=3)
                 if gallery:
                     messages.append({
                         "role": "assistant",
                         "text": f"**{overlay}** photos for *{q}*:",
-                        "gallery": gallery,
+                        "gallery": gallery[:3],
                         "source": source,
                     })
                 else:
