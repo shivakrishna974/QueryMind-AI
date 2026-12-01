@@ -108,6 +108,20 @@ def _build_overlay_label(query: str, title: str) -> str:
     return (title or "Photo")[:32]
 
 
+def _is_logo_or_junk(url: str, query: str) -> bool:
+    u_low = url.lower()
+    q_low = query.lower()
+    junk_words = [
+        "logo", "brand", "emblem", "badge", "icon", "vector", "clipart",
+        "opel", "skoda", "jaguar", "honda", "toyota", "bmw", "audi", "mercedes",
+        "car-logo", "car_logo", "automotive", "symbol", "trademark"
+    ]
+    for jw in junk_words:
+        if jw in u_low and jw not in q_low:
+            return True
+    return False
+
+
 def search_real_images(query: str, limit: int = 12) -> list[dict]:
     search_q = query.strip()
     if "image" not in search_q.lower() and "photo" not in search_q.lower():
@@ -121,7 +135,6 @@ def search_real_images(query: str, limit: int = 12) -> list[dict]:
 
     images_out: list[dict] = []
     seen_urls: set[str] = set()
-    first_page = random.randint(1, 25)
 
     try:
         resp = requests.get(
@@ -129,15 +142,14 @@ def search_real_images(query: str, limit: int = 12) -> list[dict]:
             params={
                 "q": search_q,
                 "form": "HDRSC3",
-                "first": str(first_page),
-                "count": "35",
+                "first": "1",
+                "count": "40",
             },
             headers=headers,
             timeout=9,
         )
         if resp.status_code == 200 and resp.text:
             html = resp.text
-            # Bing embeds JSON-like attributes with murl (media URL) and turl (thumbnail URL)
             murls = re.findall(r"&quot;murl&quot;:&quot;(https?://[^&]+?)&quot;", html)
             if not murls:
                 murls = re.findall(r'"murl"\s*:\s*"(https?://[^"]+?)"', html)
@@ -152,7 +164,6 @@ def search_real_images(query: str, limit: int = 12) -> list[dict]:
                 thumb_u = urllib.parse.unquote(turls[idx]).strip() if idx < len(turls) else clean_u
                 candidates.append((clean_u, thumb_u))
 
-            random.shuffle(candidates)
             for primary_u, fallback_u in candidates:
                 if not primary_u.startswith("http"):
                     continue
@@ -160,6 +171,8 @@ def search_real_images(query: str, limit: int = 12) -> list[dict]:
                     continue
                 low_p = urllib.parse.urlparse(primary_u).path.lower()
                 if low_p.endswith((".svg", ".gif")):
+                    continue
+                if _is_logo_or_junk(primary_u, query):
                     continue
                 seen_urls.add(primary_u)
                 images_out.append({
@@ -481,7 +494,7 @@ TPL = """<!DOCTYPE html>
     color: inherit;
   }
 
-  /* Quick Filter Chips (like Bing image tags) */
+  /* Quick Filter Chips */
   .tag-pills {
     display: flex;
     flex-wrap: wrap;
@@ -501,7 +514,7 @@ TPL = """<!DOCTYPE html>
   }
   .tag-pill:hover { background: #e2e8f0; }
 
-  /* Bing-style Image Grid + Overlay Text */
+  /* Image Grid + Overlay Text */
   .img-gallery {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
