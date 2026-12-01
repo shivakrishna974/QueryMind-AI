@@ -96,12 +96,12 @@ def _extract_image_keywords(query: str) -> str:
         "image", "images", "photo", "photos", "picture", "pictures",
         "wallpaper", "wallpapers", "draw", "pic", "pics", "greeting",
         "scenery", "art", "generate", "create", "show", "me", "a", "an",
-        "the", "with", "for", "of", "in", "on", "and", "good"
+        "the", "with", "for", "of", "in", "on", "and", "good", "seeing"
     }
     words = [w.strip(".,!?:;\"'()/") for w in query.lower().split()]
     kept = [w for w in words if w and w not in stop_words]
     if kept:
-        return " ".join(kept[:4])
+        return " ".join(kept[:5])
     return query.strip()
 
 
@@ -119,22 +119,27 @@ def _build_overlay_label(query: str, title: str) -> str:
     return (title or "Photo")[:32]
 
 
-def search_real_images(query: str, limit: int = 6) -> list[dict]:
+def search_real_images(query: str, limit: int = 8) -> list[dict]:
     kw = _extract_image_keywords(query)
-    search_terms = [kw]
-    if kw != query.strip().lower():
+    kw_parts = kw.split()
+    search_terms: list[str] = []
+
+    if kw:
+        search_terms.append(kw)
+    for part in kw_parts:
+        if len(part) >= 3 and part not in search_terms:
+            search_terms.append(part)
+    if query.strip().lower() not in search_terms:
         search_terms.append(query.strip())
     if "sunset" not in kw.lower() and any(w in query.lower() for w in ["evening", "good evening"]):
         search_terms.append("sunset")
 
-    images_out: list[dict] = []
+    pool: list[dict] = []
     seen_urls: set[str] = set()
     headers = {"User-Agent": "QueryMindAI/1.0 (https://querymind-ai-h8i1.onrender.com)"}
     blocked_exts = (".svg", ".tif", ".tiff", ".pdf", ".ogg", ".ogv", ".webm", ".wav", ".mp3", ".flac", ".djvu")
 
-    for term in search_terms:
-        if len(images_out) >= limit:
-            break
+    for term in search_terms[:4]:
         try:
             resp = requests.get(
                 "https://commons.wikimedia.org/w/api.php",
@@ -143,7 +148,7 @@ def search_real_images(query: str, limit: int = 6) -> list[dict]:
                     "generator": "search",
                     "gsrsearch": term,
                     "gsrnamespace": "6",
-                    "gsrlimit": limit * 3,
+                    "gsrlimit": 18,
                     "prop": "imageinfo",
                     "iiprop": "url",
                     "iiurlwidth": 640,
@@ -155,6 +160,7 @@ def search_real_images(query: str, limit: int = 6) -> list[dict]:
             if resp.status_code != 200:
                 continue
             pages = (resp.json().get("query") or {}).get("pages") or {}
+            term_items: list[dict] = []
             for page in pages.values():
                 raw_title = (page.get("title") or "").replace("File:", "")
                 clean_title = os.path.splitext(raw_title)[0].replace("_", " ").strip()
@@ -169,17 +175,18 @@ def search_real_images(query: str, limit: int = 6) -> list[dict]:
                 if any(low_path.endswith(ext) for ext in blocked_exts):
                     continue
                 seen_urls.add(img_url)
-                images_out.append({
+                term_items.append({
                     "title": clean_title or term,
                     "overlay_text": _build_overlay_label(query, clean_title or term),
                     "img_url": img_url,
                 })
-                if len(images_out) >= limit:
-                    break
+            random.shuffle(term_items)
+            pool.extend(term_items[:4])
         except Exception:
             pass
 
-    return images_out[:limit]
+    random.shuffle(pool)
+    return pool[:limit]
 
 
 TPL = """<!DOCTYPE html>
@@ -843,7 +850,7 @@ TPL = """<!DOCTYPE html>
       <div id="plusMenu" class="plus-menu">
         <button type="button" class="plus-item" onclick="triggerFileUpload()">📎 Upload File (PDF/DOCX/PPTX/PNG/JPG/TXT)</button>
         <button type="button" class="plus-item" onclick="selectTool('Disease prediction check: I have fever, cough, and body ache for 2 days. Possible conditions and precautions?')">🩺 Disease Prediction</button>
-        <button type="button" class="plus-item" onclick="selectTool('good evening images with coffee cups seeing a sunset')">🖼️ Real Images</button>
+        <button type="button" class="plus-item" onclick="selectTool('good evening with coffee cups and seeing a sunset')">🖼️ Real Images</button>
         <button type="button" class="plus-item" onclick="selectTool('Write Python code for a simple Flask route')">💻 Write Code</button>
         <button type="button" class="plus-item" onclick="selectTool('current time and date')">🕒 Current Time &amp; Date</button>
       </div>
@@ -1186,7 +1193,7 @@ def home():
                 tag = f"\n\n*[Disease Prediction & Triage • Model: {model_used}]*" if model_used else ""
                 messages.append({"role": "assistant", "text": f"{ans}{tag}"})
             elif is_img:
-                gallery = search_real_images(q, limit=6)
+                gallery = search_real_images(q, limit=8)
                 if gallery:
                     messages.append({
                         "role": "assistant",
