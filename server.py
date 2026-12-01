@@ -1,9 +1,9 @@
 import base64
 import io
-import math
 import os
 import random
 import time
+import urllib.parse
 from datetime import datetime, timezone, timedelta
 import requests
 from flask import Flask, request, render_template_string, session, redirect, url_for, Response, jsonify
@@ -22,11 +22,6 @@ try:
     from pptx import Presentation
 except ImportError:
     Presentation = None
-
-try:
-    from PIL import Image, ImageDraw, ImageFilter
-except ImportError:
-    Image = None
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-secret-key-2026")
@@ -96,106 +91,79 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 12000) -> tup
     return "", "Unsupported"
 
 
-def _pick_palette(prompt_lower: str) -> tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]:
-    if any(k in prompt_lower for k in ["evening", "sunset", "twilight", "dusk", "orange"]):
-        return (28, 20, 66), (234, 88, 12), (253, 224, 71)
-    if any(k in prompt_lower for k in ["night", "moon", "stars", "midnight"]):
-        return (9, 16, 42), (30, 64, 175), (186, 230, 253)
-    if any(k in prompt_lower for k in ["morning", "sunrise", "dawn", "nature", "forest", "green"]):
-        return (14, 74, 110), (16, 185, 129), (254, 240, 138)
-    return (15, 23, 42), (37, 99, 235), (125, 211, 252)
+def _extract_image_keywords(query: str) -> str:
+    stop_words = {
+        "image", "images", "photo", "photos", "picture", "pictures",
+        "wallpaper", "wallpapers", "draw", "pic", "pics", "greeting",
+        "scenery", "art", "generate", "create", "show", "me", "a", "an",
+        "the", "with", "for", "of", "in", "on", "and", "good", "evening", "morning", "night"
+    }
+    words = [w.strip(".,!?:;\"'()") for w in query.lower().split()]
+    kept = [w for w in words if w and w not in stop_words]
+    if kept:
+        return " ".join(kept[:4])
+    return query.strip()
 
 
-def _draw_coffee_scene(draw: ImageDraw.ImageDraw, w: int, h: int, glow: tuple[int, int, int], rng: random.Random):
-    table_top = int(h * 0.66)
-    draw.rectangle((0, table_top, w, h), fill=(36, 22, 16))
-    draw.rectangle((0, table_top, w, table_top + 10), fill=(78, 48, 32))
+def search_real_images(query: str, limit: int = 6) -> list[dict]:
+    kw = _extract_image_keywords(query)
+    search_terms = [kw]
+    if kw != query.strip().lower():
+        search_terms.append(query.strip())
 
-    cups = [int(w * 0.36), int(w * 0.60)]
-    for cx in cups:
-        cup_w, cup_h = 84, 68
-        left = cx - cup_w // 2
-        top = table_top - cup_h + 6
-        right = cx + cup_w // 2
-        bottom = table_top + 6
+    images_out: list[dict] = []
+    seen_urls: set[str] = set()
+    headers = {"User-Agent": "QueryMindAI/1.0 (contact@querymind.local)"}
 
-        # Saucer
-        draw.ellipse((cx - 64, bottom - 4, cx + 64, bottom + 14), fill=(226, 232, 240))
-        # Handle
-        draw.arc((right - 10, top + 12, right + 24, bottom - 12), start=270, end=90, fill=(241, 245, 249), width=7)
-        # Mug body
-        draw.rounded_rectangle((left, top, right, bottom), radius=14, fill=(248, 250, 252))
-        # Coffee surface
-        draw.ellipse((left + 7, top + 3, right - 7, top + 19), fill=(69, 34, 16))
+    for term in search_terms:
+        if len(images_out) >= limit:
+            break
+        try:
+            resp = requests.get(
+                "https://commons.wikimedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": term,
+                    "gsrnamespace": "6",
+                    "gsrlimit": limit * 2,
+                    "prop": "imageinfo",
+                    "iiprop": "url|extmetadata",
+                    "iiurlwidth": 640,
+                    "format": "json",
+                },
+                headers=headers,
+                timeout=8,
+            )
+            if resp.status_code != 200:
+                continue
+            pages = (resp.json().get("query") or {}).get("pages") or {}
+            for page in pages.values():
+                raw_title = (page.get("title") or "").replace("File:", "")
+                clean_title = os.path.splitext(raw_title)[0].replace("_", " ").strip()
+                ii_list = page.get("imageinfo") or []
+                if not ii_list:
+                    continue
+                info = ii_list[0]
+                img_url = info.get("thumburl") or info.get("url") or ""
+                if not img_url or img_url in seen_urls:
+                    continue
+                low_u = img_url.lower()
+                if low_u.endswith((".svg", ".tif", ".tiff", ".pdf", ".ogg", ".ogv", ".webm")):
+                    continue
+                if not any(low_u.endswith(ext) or f"/{640}px-" in low_u for ext in (".jpg", ".jpeg", ".png", ".webp")):
+                    continue
+                seen_urls.add(img_url)
+                images_out.append({
+                    "title": clean_title or term,
+                    "img_url": img_url,
+                })
+                if len(images_out) >= limit:
+                    break
+        except Exception:
+            pass
 
-        # Steam wisps
-        for s_idx in range(2):
-            pts = []
-            ox = cx - 12 + s_idx * 24 + rng.randint(-5, 5)
-            for step in range(18):
-                t = step / 17.0
-                py = top - 8 - t * 62
-                px = ox + math.sin(t * math.pi * 2 + s_idx) * 10
-                pts.append((px, py))
-            draw.line(pts, fill=(255, 255, 255), width=3)
-
-    # Warm glow over table
-    for rad in range(110, 20, -25):
-        draw.ellipse((w // 2 - rad, table_top - 45 - rad // 2, w // 2 + rad, table_top - 45 + rad // 2), outline=glow, width=2)
-
-
-def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
-    if Image is None:
-        return None, "Pillow not installed."
-
-    rng = random.Random(seed)
-    w, h = 768, 432
-    p_low = prompt.lower()
-    c_top, c_mid, c_glow = _pick_palette(p_low)
-
-    img = Image.new("RGB", (w, h), c_top)
-    draw = ImageDraw.Draw(img)
-
-    for y in range(h):
-        t = y / max(1, h - 1)
-        if t < 0.65:
-            k = t / 0.65
-            r = int(c_top[0] + (c_mid[0] - c_top[0]) * k)
-            g = int(c_top[1] + (c_mid[1] - c_top[1]) * k)
-            b = int(c_top[2] + (c_mid[2] - c_top[2]) * k)
-        else:
-            k = (t - 0.65) / 0.35
-            r = int(c_mid[0] + (c_glow[0] - c_mid[0]) * k)
-            g = int(c_mid[1] + (c_glow[1] - c_mid[1]) * k)
-            b = int(c_mid[2] + (c_glow[2] - c_mid[2]) * k)
-        draw.line([(0, y), (w, y)], fill=(r, g, b))
-
-    has_coffee = any(k in p_low for k in ["coffee", "cup", "mug", "tea", "cafe"])
-    if has_coffee:
-        _draw_coffee_scene(draw, w, h, c_glow, rng)
-    else:
-        sun_x = rng.randint(int(w * 0.3), int(w * 0.7))
-        sun_y = int(h * 0.56)
-        for rad in range(120, 16, -20):
-            draw.ellipse((sun_x - rad, sun_y - rad, sun_x + rad, sun_y + rad), fill=c_glow)
-        for _ in range(28):
-            sx = rng.randint(12, w - 12)
-            sy = rng.randint(12, int(h * 0.42))
-            sr = rng.randint(1, 3)
-            draw.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill=(255, 255, 255))
-        horizon_y = int(h * 0.68)
-        pts = [(0, h)]
-        for x in range(0, w + 48, 48):
-            hy = horizon_y - rng.randint(12, 64)
-            pts.append((x, hy))
-        pts.append((w, h))
-        draw.polygon(pts, fill=(15, 20, 36))
-
-    img = img.filter(ImageFilter.GaussianBlur(radius=1.0))
-    buf = io.BytesIO()
-    img.save(buf, format="PNG", optimize=True)
-    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
-    return f"data:image/png;base64,{b64}", "QueryMind Studio (GROQ + PIL)"
+    return images_out[:limit]
 
 
 TPL = """<!DOCTYPE html>
@@ -466,7 +434,7 @@ TPL = """<!DOCTYPE html>
     font-size: 14.5px;
     line-height: 1.6;
     color: #1f2937;
-    max-width: 88%;
+    max-width: 92%;
     word-wrap: break-word;
   }
   .msg-row.user .bubble {
@@ -502,23 +470,37 @@ TPL = """<!DOCTYPE html>
     padding: 0;
     color: inherit;
   }
-  .gen-img-box {
+
+  /* Chrome-style Image Grid */
+  .img-gallery {
+    display: grid;
+    grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+    gap: 12px;
     margin-top: 10px;
+    width: 100%;
+  }
+  .img-tile {
     background: #f8fafc;
     border: 1px solid #e5e7eb;
-    border-radius: 14px;
-    padding: 12px;
-    max-width: 480px;
+    border-radius: 12px;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
   }
-  .gen-img-box img {
+  .img-tile img {
     width: 100%;
-    border-radius: 10px;
+    height: 145px;
+    object-fit: cover;
     display: block;
+    background: #e2e8f0;
   }
-  .img-status {
-    font-size: 12.5px;
-    color: #4b5563;
-    margin-top: 6px;
+  .img-caption {
+    padding: 7px 10px;
+    font-size: 12px;
+    color: #374151;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
 
   /* Pill Input Bar + Inside Mic + Plus Popover + File Chip */
@@ -680,6 +662,7 @@ TPL = """<!DOCTYPE html>
     .hero-banner { padding: 20px 18px; border-radius: 16px; }
     .hero-title { font-size: 21px; }
     .hero-sub { font-size: 12.5px; }
+    .img-gallery { grid-template-columns: repeat(2, 1fr); }
   }
 </style>
 </head>
@@ -751,11 +734,18 @@ TPL = """<!DOCTYPE html>
         <div class="msg-row">
           <div class="bot-icon">🧠</div>
           <div class="bubble">
+            {% if m.text %}
             <div class="md-body raw-md">{{ m.text }}</div>
+            {% endif %}
 
-            {% if m.img_prompt %}
-            <div class="gen-img-box" data-prompt="{{ m.img_prompt }}" data-seed="{{ m.img_seed }}">
-              <div class="img-status">Generating image...</div>
+            {% if m.gallery %}
+            <div class="img-gallery">
+              {% for g in m.gallery %}
+              <div class="img-tile">
+                <img src="{{ g.img_url }}" alt="{{ g.title }}" loading="lazy" onerror="this.parentElement.style.display='none'">
+                <div class="img-caption" title="{{ g.title }}">{{ g.title }}</div>
+              </div>
+              {% endfor %}
             </div>
             {% endif %}
           </div>
@@ -773,7 +763,7 @@ TPL = """<!DOCTYPE html>
       <div id="plusMenu" class="plus-menu">
         <button type="button" class="plus-item" onclick="triggerFileUpload()">📎 Upload File (PDF/DOCX/PPTX/PNG/JPG/TXT)</button>
         <button type="button" class="plus-item" onclick="selectTool('Disease prediction check: I have fever, cough, and body ache for 2 days. Possible conditions and precautions?')">🩺 Disease Prediction</button>
-        <button type="button" class="plus-item" onclick="selectTool('Good evening image with coffee cups seeing a sunset')">🖼️ Generate Image</button>
+        <button type="button" class="plus-item" onclick="selectTool('good evening images with coffee cups seeing a sunset')">🖼️ Real Images</button>
         <button type="button" class="plus-item" onclick="selectTool('Write Python code for a simple Flask route')">💻 Write Code</button>
         <button type="button" class="plus-item" onclick="selectTool('current time and date')">🕒 Current Time &amp; Date</button>
       </div>
@@ -878,35 +868,12 @@ TPL = """<!DOCTYPE html>
       menu.classList.remove('open');
     }
   });
-  async function loadGeneratedBox(box) {
-    const prompt = box.getAttribute('data-prompt');
-    const seed = box.getAttribute('data-seed') || String(Math.floor(Math.random() * 999999));
-    try {
-      const res = await fetch('/api/image', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt, seed })
-      });
-      const data = await res.json();
-      if (data.ok && data.image_data_url) {
-        box.innerHTML = `
-          <img src="${data.image_data_url}" alt="Generated Visual">
-          <div class="img-status">Generated via ${data.provider}</div>
-        `;
-      } else {
-        box.innerHTML = `<div class="img-status">${data.reason || 'Visual prompt ready.'}</div>`;
-      }
-    } catch (err) {
-      box.innerHTML = `<div class="img-status">Visual prompt ready.</div>`;
-    }
-  }
   document.addEventListener('DOMContentLoaded', () => {
     if (window.marked) {
       document.querySelectorAll('.raw-md').forEach(el => {
         el.innerHTML = marked.parse(el.textContent);
       });
     }
-    document.querySelectorAll('.gen-img-box').forEach(box => loadGeneratedBox(box));
     const feed = document.getElementById('chatFeed');
     if (feed) feed.scrollTop = feed.scrollHeight;
   });
@@ -1038,23 +1005,6 @@ def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: st
     )
 
 
-@app.route("/api/image", methods=["POST"])
-def api_image():
-    payload = request.get_json(silent=True) or {}
-    prompt = (payload.get("prompt") or "").strip()
-    if not prompt:
-        return jsonify({"ok": False, "reason": "Missing image prompt."}), 400
-    try:
-        seed = int(payload.get("seed") or random.randint(1, 999999))
-    except Exception:
-        seed = random.randint(1, 999999)
-
-    data_url, info = fetch_image_with_fallback(prompt, seed)
-    if data_url:
-        return jsonify({"ok": True, "image_data_url": data_url, "provider": info})
-    return jsonify({"ok": False, "reason": info})
-
-
 @app.route("/", methods=["GET", "POST"])
 def home():
     try:
@@ -1148,21 +1098,18 @@ def home():
                 tag = f"\n\n*[Disease Prediction & Triage • Model: {model_used}]*" if model_used else ""
                 messages.append({"role": "assistant", "text": f"{ans}{tag}"})
             elif is_img:
-                sys_prompt = (
-                    "Convert the user's request into a single, vivid, concise English image generation prompt "
-                    "(20-30 words). Focus on clean composition, rich lighting, and clear details. "
-                    "Do not add text overlays unless explicitly asked. Output ONLY the prompt text."
-                )
-                enhanced_prompt, model_used = call_groq(sys_prompt, q)
-                if not model_used:
-                    enhanced_prompt = q
-                seed = random.randint(1, 999999)
-                messages.append({
-                    "role": "assistant",
-                    "text": f"**Visual Prompt:** {enhanced_prompt}",
-                    "img_prompt": enhanced_prompt,
-                    "img_seed": seed,
-                })
+                gallery = search_real_images(q, limit=6)
+                if gallery:
+                    messages.append({
+                        "role": "assistant",
+                        "text": f"Images for **{_extract_image_keywords(q)}**:",
+                        "gallery": gallery,
+                    })
+                else:
+                    messages.append({
+                        "role": "assistant",
+                        "text": f"No matching photos found right now for **{q}**. Try a simpler keyword like *sunset*, *coffee*, or *nature*.",
+                    })
             else:
                 ist_now = get_current_ist_str()
                 sys_prompt = (
