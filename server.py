@@ -36,6 +36,11 @@ IST = timezone(timedelta(hours=5, minutes=30))
 ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
 _MODEL_CACHE = {"models": [], "ts": 0.0}
 
+BLOCKED_PHOTO_WORDS = (
+    "quote", "quotes", "text", "card", "banner", "poster",
+    "meme", "logo", "icon", "clipart", "vector", "blank"
+)
+
 
 def get_current_ist_str() -> str:
     now_ist = datetime.now(IST)
@@ -224,12 +229,12 @@ def _plan_photo_search(query: str) -> tuple[str, str]:
         query.lower(),
     )
     cleaned = re.sub(r"\s+", " ", cleaned).strip() or query.strip()
-    overlay = cleaned.title()[:32]
+    fallback_overlay = cleaned.title()[:32]
 
     sys_msg = (
         "Convert any user image request into valid JSON with keys: "
-        "'search_query' (2-4 clean English photography keywords) and "
-        "'overlay' (short 1-4 word title/greeting label to show on the image). "
+        "'search_query' (2-4 visual photography keywords describing real scenes/objects for photo search) and "
+        "'overlay' (short 1-4 word title/label to display over the image). "
         "Return ONLY JSON."
     )
     raw, model_used = call_groq(sys_msg, query)
@@ -240,10 +245,15 @@ def _plan_photo_search(query: str) -> tuple[str, str]:
             sq = str(parsed.get("search_query") or "").strip()
             ov = str(parsed.get("overlay") or "").strip()[:32]
             if sq:
-                return sq, (ov or overlay)
+                return sq, (ov or fallback_overlay)
         except Exception:
             pass
-    return cleaned, overlay
+    return cleaned, fallback_overlay
+
+
+def _is_junk_photo_meta(text: str) -> bool:
+    low = (text or "").lower()
+    return any(bw in low for bw in BLOCKED_PHOTO_WORDS)
 
 
 def search_pexels_photos(query: str, limit: int = 8) -> tuple[list[dict], str, str]:
@@ -264,6 +274,9 @@ def search_pexels_photos(query: str, limit: int = 8) -> tuple[list[dict], str, s
             )
             if resp.status_code == 200:
                 for p in (resp.json().get("photos") or []):
+                    alt_txt = p.get("alt") or search_q
+                    if _is_junk_photo_meta(alt_txt):
+                        continue
                     src = p.get("src") or {}
                     img_url = src.get("medium") or src.get("large") or src.get("original") or ""
                     full_url = src.get("large2x") or src.get("large") or img_url
@@ -275,7 +288,7 @@ def search_pexels_photos(query: str, limit: int = 8) -> tuple[list[dict], str, s
                         "overlay_text": overlay,
                         "photographer": p.get("photographer") or "Pexels",
                         "photo_page": p.get("url") or "https://www.pexels.com",
-                        "alt": p.get("alt") or search_q,
+                        "alt": alt_txt,
                     })
                     if len(photos_out) >= limit:
                         break
@@ -284,7 +297,6 @@ def search_pexels_photos(query: str, limit: int = 8) -> tuple[list[dict], str, s
         except Exception:
             pass
 
-    # Fallback to Wikimedia Commons if PEXELS_API_KEY is missing or empty
     try:
         resp = requests.get(
             "https://commons.wikimedia.org/w/api.php",
@@ -293,7 +305,7 @@ def search_pexels_photos(query: str, limit: int = 8) -> tuple[list[dict], str, s
                 "generator": "search",
                 "gsrsearch": search_q,
                 "gsrnamespace": "6",
-                "gsrlimit": "15",
+                "gsrlimit": "18",
                 "prop": "imageinfo",
                 "iiprop": "url",
                 "iiurlwidth": "640",
@@ -305,6 +317,9 @@ def search_pexels_photos(query: str, limit: int = 8) -> tuple[list[dict], str, s
         if resp.status_code == 200:
             pages = (resp.json().get("query") or {}).get("pages") or {}
             for page in pages.values():
+                title_txt = (page.get("title") or "").replace("File:", "")
+                if _is_junk_photo_meta(title_txt):
+                    continue
                 ii = (page.get("imageinfo") or [{}])[0]
                 u = ii.get("thumburl") or ii.get("url") or ""
                 if not u or u.lower().endswith((".svg", ".pdf", ".tif", ".tiff", ".ogg", ".webm")):
@@ -315,7 +330,7 @@ def search_pexels_photos(query: str, limit: int = 8) -> tuple[list[dict], str, s
                     "overlay_text": overlay,
                     "photographer": "Wikimedia Commons",
                     "photo_page": "https://commons.wikimedia.org",
-                    "alt": search_q,
+                    "alt": title_txt or search_q,
                 })
                 if len(photos_out) >= limit:
                     break
@@ -630,7 +645,7 @@ TPL = """<!DOCTYPE html>
     color: inherit;
   }
 
-  /* Pexels Photo Gallery + Overlay */
+  /* Photo Gallery + Overlay */
   .img-gallery {
     display: grid;
     grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
@@ -1002,7 +1017,7 @@ TPL = """<!DOCTYPE html>
       <div id="plusMenu" class="plus-menu">
         <button type="button" class="plus-item" onclick="triggerFileUpload()">📎 Upload File (PDF/DOCX/PPTX/PNG/JPG/TXT)</button>
         <button type="button" class="plus-item" onclick="selectTool('Disease prediction check: I have fever, cough, and body ache for 2 days. Possible conditions and precautions?')">🩺 Disease Prediction</button>
-        <button type="button" class="plus-item" onclick="selectTool('sunset over ocean images')">🖼️ Search Photos</button>
+        <button type="button" class="plus-item" onclick="selectTool('nature landscape images')">🖼️ Search Photos</button>
         <button type="button" class="plus-item" onclick="selectTool('Write Python code for a simple Flask route')">💻 Write Code</button>
         <button type="button" class="plus-item" onclick="selectTool('current time and date')">🕒 Current Time &amp; Date</button>
       </div>
