@@ -1,5 +1,6 @@
 import base64
 import io
+import json
 import os
 import random
 import re
@@ -43,8 +44,6 @@ UNUSUAL_KEYWORDS = {
     "opel", "skoda", "jaguar", "honda", "toyota", "bmw", "audi", "mercedes", "ford",
     "trademark", "symbol", "font", "typography", "qr", "barcode", "passport", "invoice"
 }
-
-ALLOWED_PHOTO_EXTS = (".jpg", ".jpeg", ".png", ".webp")
 
 
 def get_current_ist_str() -> str:
@@ -104,34 +103,107 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 12000) -> tup
     return "", "Unsupported"
 
 
-def _build_overlay_label(query: str, title: str) -> str:
-    q_low = query.lower()
-    if "good evening" in q_low or "evening" in q_low:
-        return "Good Evening"
-    if "good morning" in q_low or "morning" in q_low:
-        return "Good Morning"
-    if "good night" in q_low or "night" in q_low:
-        return "Good Night"
-    if "birthday" in q_low:
-        return "Happy Birthday"
-    clean_q = re.sub(
-        r"\b(image|images|photo|photos|picture|pictures|wallpaper|draw|pic|pics|show|me|please|with)\b",
-        "",
-        q_low,
-    ).strip()
-    if clean_q:
-        return clean_q.title()[:32]
-    return (title or "Photo")[:32]
+def get_available_models(headers: dict) -> list:
+    now = time.time()
+    if _MODEL_CACHE["models"] and (now - _MODEL_CACHE["ts"]) < 3600:
+        return _MODEL_CACHE["models"]
+    try:
+        r = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=5)
+        if r.status_code == 200:
+            items = r.json().get("data", [])
+            ids = [
+                m.get("id")
+                for m in items
+                if m.get("id")
+                and not any(skip in m.get("id").lower() for skip in ["whisper", "guard", "tts", "playai", "embed", "allam"])
+            ]
+            if ids:
+                _MODEL_CACHE["models"] = ids
+                _MODEL_CACHE["ts"] = now
+                return ids
+    except Exception:
+        pass
+    return []
 
 
-def _extract_subject_words(query: str) -> list[str]:
-    cleaned = re.sub(
-        r"\b(image|images|photo|photos|picture|pictures|wallpaper|wallpapers|draw|pic|pics|show|me|please|with|and|a|an|the|for|of|in|good)\b",
+def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
+    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
+        return "GROQ_API_KEY set cheyyaledu.", ""
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    candidates = [
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+    ]
+    for m in get_available_models(headers):
+        if m not in candidates:
+            candidates.append(m)
+
+    last_err = ""
+    for model_name in candidates[:4]:
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": model_name,
+                    "messages": [
+                        {"role": "system", "content": system_msg},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "temperature": 0.4,
+                },
+                timeout=18,
+            )
+            if r.status_code == 200:
+                data = r.json()
+                reply = data["choices"][0]["message"]["content"].strip()
+                return reply, model_name
+            last_err = f"({model_name} -> {r.status_code}): {r.text[:160]}"
+            if r.status_code not in (400, 404):
+                return f"Groq API Error {last_err}", ""
+        except Exception as e:
+            last_err = f"({model_name}): {e}"
+
+    return f"Groq Request Failed {last_err}", ""
+
+
+def _groq_image_plan(query: str) -> tuple[list[str], str]:
+    fallback_overlay = "Good Evening" if "evening" in query.lower() else query.strip().title()[:28]
+    cleaned_q = re.sub(
+        r"\b(image|images|photo|photos|picture|pictures|wallpaper|wallpapers|draw|pic|pics|show|me|please)\b",
         " ",
         query.lower(),
     )
-    tokens = re.findall(r"[a-z]{3,}", cleaned)
-    return list(dict.fromkeys(tokens))
+    cleaned_q = re.sub(r"\s+", " ", cleaned_q).strip() or query.strip()
+    fallback_queries = [cleaned_q, "sunset", "evening sky"]
+
+    sys_msg = (
+        "You are an image search assistant. Given a user image request, return ONLY valid JSON with keys: "
+        "'queries' (a list of 3 concise real-photo search phrases without words like 'images' or 'photos') "
+        "and 'overlay' (a short 1-4 word title/greeting label to show on the image)."
+    )
+    raw_reply, model_used = call_groq(sys_msg, query)
+    if not model_used:
+        return fallback_queries, fallback_overlay
+
+    try:
+        json_match = re.search(r"\{.*\}", raw_reply, re.DOTALL)
+        parsed = json.loads(json_match.group(0) if json_match else raw_reply)
+        qs = [str(x).strip() for x in (parsed.get("queries") or []) if str(x).strip()][:3]
+        ov = str(parsed.get("overlay") or "").strip()[:32]
+        if qs:
+            return qs, (ov or fallback_overlay)
+    except Exception:
+        pass
+
+    return fallback_queries, fallback_overlay
 
 
 def _is_unusual_image(img_url: str, title: str, query: str) -> bool:
@@ -140,7 +212,7 @@ def _is_unusual_image(img_url: str, title: str, query: str) -> bool:
     parsed = urllib.parse.urlparse(img_url)
     path_low = parsed.path.lower()
 
-    if not any(path_low.endswith(ext) for ext in ALLOWED_PHOTO_EXTS):
+    if any(path_low.endswith(ext) for ext in (".svg", ".gif", ".tif", ".tiff", ".pdf", ".ogg", ".ogv", ".webm")):
         return True
 
     combined = re.sub(r"[_\-/]+", " ", f"{path_low} {title.lower()}")
@@ -151,43 +223,7 @@ def _is_unusual_image(img_url: str, title: str, query: str) -> bool:
         if bad in words and bad not in q_low:
             return True
 
-    subj_words = _extract_subject_words(query)
-    if subj_words:
-        relevant_pool = set(subj_words)
-        if "evening" in subj_words:
-            relevant_pool.update({"sunset", "dusk", "twilight", "sky", "lake", "clouds", "horizon", "warm"})
-        if "flowers" in subj_words or "flower" in subj_words:
-            relevant_pool.update({"flower", "flowers", "blossom", "petal", "rose", "lotus", "garden"})
-        if "coffee" in subj_words:
-            relevant_pool.update({"coffee", "cup", "mug", "espresso", "latte", "cafe"})
-        if not any(rw in words for rw in relevant_pool):
-            return True
-
     return False
-
-
-def _extract_clean_queries(query: str) -> list[str]:
-    q_low = query.lower().strip()
-    cleaned = re.sub(
-        r"\b(image|images|photo|photos|picture|pictures|wallpaper|wallpapers|draw|pic|pics|show|me|please|with|and|a|an|the|for|of|in)\b",
-        " ",
-        q_low,
-    )
-    cleaned = re.sub(r"\s+", " ", cleaned).strip()
-    queries: list[str] = []
-
-    if "evening" in q_low:
-        for term in ["sunset coffee evening", "evening flowers sunset", "golden sunset lake", "evening sky clouds"]:
-            if term not in queries:
-                queries.append(term)
-    if cleaned and cleaned not in queries:
-        queries.insert(0, cleaned)
-    for w in _extract_subject_words(query):
-        if w not in queries:
-            queries.append(w)
-    if not queries:
-        queries.append("sunset")
-    return queries[:4]
 
 
 def _search_openverse(term: str, overlay: str, query: str, seen_urls: set[str], limit: int = 4) -> list[dict]:
@@ -272,21 +308,20 @@ def _search_commons(term: str, overlay: str, query: str, seen_urls: set[str], li
     return out
 
 
-def search_real_images(query: str, limit: int = 12) -> list[dict]:
-    search_queries = _extract_clean_queries(query)
-    overlay = _build_overlay_label(query, query)
+def search_real_images(query: str, limit: int = 12) -> tuple[list[dict], str]:
+    search_queries, overlay = _groq_image_plan(query)
     images_out: list[dict] = []
     seen_urls: set[str] = set()
 
     for term in search_queries:
         if len(images_out) >= limit:
             break
-        images_out.extend(_search_openverse(term, overlay, query, seen_urls, limit=3))
+        images_out.extend(_search_openverse(term, overlay, query, seen_urls, limit=4))
         if len(images_out) < limit:
-            images_out.extend(_search_commons(term, overlay, query, seen_urls, limit=3))
+            images_out.extend(_search_commons(term, overlay, query, seen_urls, limit=4))
 
     random.shuffle(images_out)
-    return images_out[:limit]
+    return images_out[:limit], overlay
 
 
 TPL = """<!DOCTYPE html>
@@ -1116,129 +1151,6 @@ TPL = """<!DOCTYPE html>
 </html>"""
 
 
-def get_available_models(headers: dict) -> list:
-    now = time.time()
-    if _MODEL_CACHE["models"] and (now - _MODEL_CACHE["ts"]) < 3600:
-        return _MODEL_CACHE["models"]
-    try:
-        r = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=5)
-        if r.status_code == 200:
-            items = r.json().get("data", [])
-            ids = [
-                m.get("id")
-                for m in items
-                if m.get("id")
-                and not any(skip in m.get("id").lower() for skip in ["whisper", "guard", "tts", "playai", "embed", "allam"])
-            ]
-            if ids:
-                _MODEL_CACHE["models"] = ids
-                _MODEL_CACHE["ts"] = now
-                return ids
-    except Exception:
-        pass
-    return []
-
-
-def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
-    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
-        return "GROQ_API_KEY set cheyyaledu.", ""
-
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json",
-    }
-
-    candidates = [
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant",
-        "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
-    ]
-    for m in get_available_models(headers):
-        if m not in candidates:
-            candidates.append(m)
-
-    last_err = ""
-    for model_name in candidates[:4]:
-        try:
-            r = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers=headers,
-                json={
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": system_msg},
-                        {"role": "user", "content": user_msg},
-                    ],
-                    "temperature": 0.4,
-                },
-                timeout=18,
-            )
-            if r.status_code == 200:
-                data = r.json()
-                reply = data["choices"][0]["message"]["content"].strip()
-                return reply, model_name
-            last_err = f"({model_name} -> {r.status_code}): {r.text[:160]}"
-            if r.status_code not in (400, 404):
-                return f"Groq API Error {last_err}", ""
-        except Exception as e:
-            last_err = f"({model_name}): {e}"
-
-    return f"Groq Request Failed {last_err}", ""
-
-
-def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: str) -> tuple[str, str]:
-    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
-        return "GROQ_API_KEY set cheyyaledu.", ""
-
-    mime = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
-    b64_img = base64.b64encode(img_bytes).decode("utf-8")
-    data_url = f"data:{mime};base64,{b64_img}"
-
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    vision_models = [
-        "meta-llama/llama-4-scout-17b-16e-instruct",
-        "meta-llama/llama-4-maverick-17b-128e-instruct",
-    ]
-    for m in vision_models:
-        try:
-            r = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers=headers,
-                json={
-                    "model": m,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": "You are QueryMind AI. Analyze the uploaded image clearly and provide concise bullet points covering key details, text (if any), and insights.",
-                        },
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": user_prompt},
-                                {"type": "image_url", "image_url": {"url": data_url}},
-                            ],
-                        },
-                    ],
-                    "temperature": 0.4,
-                },
-                timeout=20,
-            )
-            if r.status_code == 200:
-                reply = r.json()["choices"][0]["message"]["content"].strip()
-                return reply, m
-        except Exception:
-            pass
-
-    return call_groq(
-        "You are QueryMind AI. The user uploaded an image file; respond helpfully in bullet points explaining what details they can share or ask about.",
-        f"Uploaded image ({ext}) with instruction: {user_prompt}",
-    )
-
-
 @app.route("/", methods=["GET", "POST"])
 def home():
     try:
@@ -1332,11 +1244,11 @@ def home():
                 tag = f"\n\n*[Disease Prediction & Triage • Model: {model_used}]*" if model_used else ""
                 messages.append({"role": "assistant", "text": f"{ans}{tag}"})
             elif is_img:
-                gallery = search_real_images(q, limit=12)
+                gallery, overlay = search_real_images(q, limit=12)
                 if gallery:
                     messages.append({
                         "role": "assistant",
-                        "text": f"Images for **{q}**:",
+                        "text": f"**{overlay}** photos for *{q}*:",
                         "gallery": gallery,
                     })
                 else:
