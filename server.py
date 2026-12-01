@@ -1,8 +1,6 @@
 import base64
 import io
 import os
-import random
-import time
 import urllib.parse
 from datetime import datetime, timezone, timedelta
 from html.parser import HTMLParser
@@ -10,17 +8,13 @@ import requests
 from pypdf import PdfReader
 from docx import Document as DocxDocument
 from pptx import Presentation
-from flask import Flask, request, render_template_string, session, redirect, url_for, Response, jsonify
+from flask import Flask, request, render_template_string, session, redirect, url_for, Response
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-secret-key-2026")
 app.config["MAX_CONTENT_LENGTH"] = 15 * 1024 * 1024  # 15 MB upload limit
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-POLLINATIONS_API_KEY = os.environ.get(
-    "POLLINATIONS_API_KEY", "bBRIsR0lwRciVCZ9PNh7GGAEZ4JgZRe1"
-).strip()
-HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
@@ -232,54 +226,6 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict]:
                 break
 
     return found[:limit]
-
-
-def _is_rate_limit_image(img_bytes: bytes) -> bool:
-    if not img_bytes or len(img_bytes) < 500:
-        return True
-    head = img_bytes[:400].lower()
-    if b"<svg" in head or b"free limit reached" in head or b"busy right now" in head or (b"pollinations" in head and b"limit" in head):
-        return True
-    return False
-
-
-def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
-    clean_prompt = f"{prompt}, centered subject, high detail, crisp focus"
-    enc = urllib.parse.quote(clean_prompt)
-    key_param = f"&key={urllib.parse.quote(POLLINATIONS_API_KEY)}" if POLLINATIONS_API_KEY else ""
-    pollinations_url = (
-        f"https://image.pollinations.ai/prompt/{enc}"
-        f"?width=768&height=576&seed={seed}&model=flux&nologo=true{key_param}"
-    )
-
-    try:
-        r = requests.get(pollinations_url, timeout=18)
-        ctype = r.headers.get("Content-Type", "").lower()
-        if r.status_code == 200 and ctype.startswith("image/") and not _is_rate_limit_image(r.content):
-            b64 = base64.b64encode(r.content).decode("utf-8")
-            return f"data:{ctype};base64,{b64}", "Pollinations Flux"
-    except Exception:
-        pass
-
-    if HF_TOKEN:
-        try:
-            hf_resp = requests.post(
-                "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell",
-                headers={
-                    "Authorization": f"Bearer {HF_TOKEN}",
-                    "Content-Type": "application/json",
-                },
-                json={"inputs": clean_prompt},
-                timeout=20,
-            )
-            ctype = hf_resp.headers.get("Content-Type", "").lower()
-            if hf_resp.status_code == 200 and ctype.startswith("image/") and len(hf_resp.content) > 500:
-                b64 = base64.b64encode(hf_resp.content).decode("utf-8")
-                return f"data:{ctype};base64,{b64}", "Hugging Face FLUX.1-schnell"
-        except Exception:
-            pass
-
-    return None, "Pollinations free tier rate limit or server busy."
 
 
 TPL = """<!DOCTYPE html>
@@ -627,36 +573,6 @@ TPL = """<!DOCTYPE html>
     word-break: break-word;
   }
   .ref-title:hover { text-decoration: underline; }
-  .gen-img-box {
-    margin-top: 10px;
-    background: #f8fafc;
-    border: 1px solid #e5e7eb;
-    border-radius: 14px;
-    padding: 12px;
-    max-width: 480px;
-  }
-  .gen-img-box img {
-    width: 100%;
-    border-radius: 10px;
-    display: block;
-  }
-  .img-status {
-    font-size: 12.5px;
-    color: #4b5563;
-    margin-top: 6px;
-  }
-  .retry-btn {
-    margin-top: 8px;
-    padding: 6px 12px;
-    border-radius: 8px;
-    border: 1px solid #cbd5e1;
-    background: #ffffff;
-    color: #1e293b;
-    font-size: 12.5px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .retry-btn:hover { background: #f1f5f9; }
 
   /* Pill Input Bar + Inside Mic + Plus Popover + File Chip */
   .input-wrap {
@@ -903,12 +819,6 @@ TPL = """<!DOCTYPE html>
               {% endfor %}
             </div>
             {% endif %}
-
-            {% if m.img_prompt %}
-            <div class="gen-img-box" data-prompt="{{ m.img_prompt }}" data-seed="{{ m.img_seed }}">
-              <div class="img-status">Generating AI image (with auto-retry &amp; fallback)...</div>
-            </div>
-            {% endif %}
           </div>
         </div>
         {% endif %}
@@ -924,7 +834,7 @@ TPL = """<!DOCTYPE html>
       <div id="plusMenu" class="plus-menu">
         <button type="button" class="plus-item" onclick="triggerFileUpload()">📎 Upload File (PDF/DOCX/PPTX/PNG/JPG/TXT)</button>
         <button type="button" class="plus-item" onclick="selectTool('Disease prediction check: I have fever, cough, and body ache for 2 days. Possible conditions and precautions?')">🩺 Disease Prediction</button>
-        <button type="button" class="plus-item" onclick="selectTool('Good night image with glowing moon and stars')">🖼️ Image (Wiki / Pinterest / AI)</button>
+        <button type="button" class="plus-item" onclick="selectTool('Good night image with glowing moon and stars')">🖼️ Image Search (Wiki / Pinterest)</button>
         <button type="button" class="plus-item" onclick="selectTool('Write Python code for a simple Flask route')">💻 Write Code</button>
         <button type="button" class="plus-item" onclick="selectTool('current time and date')">🕒 Current Time &amp; Date</button>
         <button type="button" class="plus-item" onclick="selectTool('Latest AI news today')">🌐 Web Search</button>
@@ -1030,42 +940,12 @@ TPL = """<!DOCTYPE html>
       menu.classList.remove('open');
     }
   });
-  async function loadGeneratedBox(box) {
-    const prompt = box.getAttribute('data-prompt');
-    const seed = box.getAttribute('data-seed') || String(Math.floor(Math.random() * 999999));
-    box.innerHTML = '<div class="img-status">⏳ Generating AI visual...</div>';
-    try {
-      const res = await fetch('/api/image', {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ prompt, seed })
-      });
-      const data = await res.json();
-      if (data.ok && data.image_data_url) {
-        box.innerHTML = `
-          <img src="${data.image_data_url}" alt="Generated Visual">
-          <div class="img-status">Generated via ${data.provider}</div>
-        `;
-      } else {
-        box.innerHTML = `
-          <div class="img-status">⚠️ ${data.reason || 'AI image service busy right now.'}</div>
-          <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
-        `;
-      }
-    } catch (err) {
-      box.innerHTML = `
-        <div class="img-status">⚠️ Network error while loading image.</div>
-        <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
-      `;
-    }
-  }
   document.addEventListener('DOMContentLoaded', () => {
     if (window.marked) {
       document.querySelectorAll('.raw-md').forEach(el => {
         el.innerHTML = marked.parse(el.textContent);
       });
     }
-    document.querySelectorAll('.gen-img-box').forEach(box => loadGeneratedBox(box));
     const feed = document.getElementById('chatFeed');
     if (feed) feed.scrollTop = feed.scrollHeight;
   });
@@ -1196,26 +1076,6 @@ def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: st
     )
 
 
-@app.route("/api/image", methods=["POST"])
-def api_image():
-    try:
-        payload = request.get_json(silent=True) or {}
-        prompt = (payload.get("prompt") or "").strip()
-        if not prompt:
-            return jsonify({"ok": False, "reason": "Missing image prompt."}), 400
-        try:
-            seed = int(payload.get("seed") or random.randint(1, 999999))
-        except Exception:
-            seed = random.randint(1, 999999)
-
-        data_url, info = fetch_image_with_fallback(prompt, seed)
-        if data_url:
-            return jsonify({"ok": True, "image_data_url": data_url, "provider": info})
-        return jsonify({"ok": False, "reason": info})
-    except Exception as e:
-        return jsonify({"ok": False, "reason": str(e)})
-
-
 def _trim_session_messages(msgs: list) -> list:
     trimmed = []
     for item in msgs[-6:]:
@@ -1223,9 +1083,6 @@ def _trim_session_messages(msgs: list) -> list:
             "role": item.get("role", "user"),
             "text": str(item.get("text", ""))[:1800],
         }
-        if item.get("img_prompt"):
-            clean_item["img_prompt"] = str(item.get("img_prompt"))[:240]
-            clean_item["img_seed"] = item.get("img_seed", 1)
         if item.get("web_images"):
             clean_item["web_images"] = item.get("web_images")[:3]
         trimmed.append(clean_item)
@@ -1300,7 +1157,7 @@ def home():
                 is_disease_q = any(w in q_lower for w in ["disease prediction", "predict disease", "symptoms", "fever", "cough", "pain", "infection", "diagnosis", "health check"])
                 is_img = any(
                     w in q_lower
-                    for w in ["image", "images", "photo", "picture", "wallpaper", "draw", "pic", "greeting", "scenery", "art", "pinterest", "wikipedia", "generate image", "create image"]
+                    for w in ["image", "images", "photo", "picture", "wallpaper", "draw", "pic", "greeting", "scenery", "art", "pinterest", "wikipedia"]
                 )
 
                 if is_time_q and not is_img:
@@ -1320,23 +1177,18 @@ def home():
                     tag = f"\n\n*[Disease Prediction & Triage • Model: {model_used}]*" if model_used else ""
                     messages.append({"role": "assistant", "text": f"{ans}{tag}"})
                 elif is_img:
-                    sys_prompt = (
-                        "Convert the user's request into a single, vivid, concise English image generation prompt "
-                        "(20-30 words). Focus on clean composition, rich lighting, and clear details. "
-                        "Do not add text overlays unless explicitly asked. Output ONLY the prompt text."
-                    )
-                    enhanced_prompt, model_used = call_groq(sys_prompt, q)
-                    if not model_used:
-                        enhanced_prompt = q
-                    seed = random.randint(1, 999999)
                     ref_items = search_sources_images(q, limit=3)
-                    messages.append({
-                        "role": "assistant",
-                        "text": f"**Wikipedia / Pinterest Results + AI Visual Prompt:** {enhanced_prompt}",
-                        "web_images": ref_items,
-                        "img_prompt": enhanced_prompt,
-                        "img_seed": seed,
-                    })
+                    if ref_items:
+                        messages.append({
+                            "role": "assistant",
+                            "text": f"**Wikimedia & Pinterest Results for:** *{q}*",
+                            "web_images": ref_items,
+                        })
+                    else:
+                        messages.append({
+                            "role": "assistant",
+                            "text": f"No matching images found right now for **{q}**.",
+                        })
                 else:
                     ist_now = get_current_ist_str()
                     web_hits = search_web(q, max_results=3)
