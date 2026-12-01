@@ -1,45 +1,29 @@
 import base64
-import hashlib
 import io
-import json
 import os
 import random
-import re
 import time
 import urllib.parse
 from datetime import datetime, timezone, timedelta
+from html.parser import HTMLParser
 import requests
+from pypdf import PdfReader
+from docx import Document as DocxDocument
+from pptx import Presentation
 from flask import Flask, request, render_template_string, session, redirect, url_for, Response, jsonify
-
-try:
-    from pypdf import PdfReader
-except ImportError:
-    PdfReader = None
-
-try:
-    from docx import Document as DocxDocument
-except ImportError:
-    DocxDocument = None
-
-try:
-    from pptx import Presentation
-except ImportError:
-    Presentation = None
 
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-secret-key-2026")
-app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB upload limit
+app.config["MAX_CONTENT_LENGTH"] = 15 * 1024 * 1024  # 15 MB upload limit
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+POLLINATIONS_API_KEY = os.environ.get(
+    "POLLINATIONS_API_KEY", "sk_LtbEBcuxcVZZlQcQJgLRIcibEBatMbBJ"
+).strip()
+HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
-_MODEL_CACHE = {"models": [], "ts": 0.0}
-
-BLOCKED_PHOTO_WORDS = (
-    "quote", "quotes", "text", "card", "banner", "poster",
-    "meme", "logo", "icon", "clipart", "vector", "blank"
-)
 
 
 def get_current_ist_str() -> str:
@@ -47,15 +31,13 @@ def get_current_ist_str() -> str:
     return now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
 
 
-def extract_document_text(file_storage, ext: str, max_chars: int = 12000) -> tuple[str, str]:
+def extract_document_text(file_storage, ext: str, max_chars: int = 18000) -> tuple[str, str]:
     raw = file_storage.read()
     if ext == ".txt":
         txt = raw.decode("utf-8", errors="replace").strip()
         return txt[:max_chars], "TXT File"
 
     if ext == ".pdf":
-        if PdfReader is None:
-            return "", "pypdf not installed"
         reader = PdfReader(io.BytesIO(raw))
         parts = []
         for idx, page in enumerate(reader.pages):
@@ -67,8 +49,6 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 12000) -> tup
         return "\n\n".join(parts)[:max_chars], f"{len(reader.pages)} page(s)"
 
     if ext == ".docx":
-        if DocxDocument is None:
-            return "", "python-docx not installed"
         doc = DocxDocument(io.BytesIO(raw))
         parts = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
         for tbl in doc.tables:
@@ -79,8 +59,6 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 12000) -> tup
         return "\n".join(parts)[:max_chars], "DOCX Document"
 
     if ext == ".pptx":
-        if Presentation is None:
-            return "", "python-pptx not installed"
         prs = Presentation(io.BytesIO(raw))
         parts = []
         for s_idx, slide in enumerate(prs.slides, start=1):
@@ -99,228 +77,236 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 12000) -> tup
     return "", "Unsupported"
 
 
-def get_available_models(headers: dict) -> list:
-    now = time.time()
-    if _MODEL_CACHE["models"] and (now - _MODEL_CACHE["ts"]) < 3600:
-        return _MODEL_CACHE["models"]
+class _DDGParser(HTMLParser):
+    def __init__(self):
+        super().__init__()
+        self.results = []
+        self._in_title = False
+        self._in_snippet = False
+        self._cur_title = []
+        self._cur_href = ""
+        self._cur_snippet = []
+
+    def handle_starttag(self, tag, attrs):
+        attr_map = dict(attrs)
+        cls = attr_map.get("class", "")
+        if tag == "a" and ("result__a" in cls or "result-link" in cls):
+            self._in_title = True
+            self._cur_title = []
+            self._cur_href = attr_map.get("href", "")
+        elif tag in ("a", "div", "span") and ("result__snippet" in cls or "result-snippet" in cls):
+            self._in_snippet = True
+            self._cur_snippet = []
+
+    def handle_endtag(self, tag):
+        if self._in_title and tag == "a":
+            self._in_title = False
+            title_txt = "".join(self._cur_title).strip()
+            href = self._cur_href.strip()
+            if "uddg=" in href:
+                q_part = href.split("uddg=", 1)[1].split("&", 1)[0]
+                href = urllib.parse.unquote(q_part)
+            if title_txt and href.startswith("http"):
+                self.results.append({"title": title_txt, "url": href, "snippet": ""})
+        elif self._in_snippet and tag in ("a", "div", "span"):
+            self._in_snippet = False
+            snip_txt = " ".join("".join(self._cur_snippet).split()).strip()
+            if snip_txt and self.results and not self.results[-1]["snippet"]:
+                self.results[-1]["snippet"] = snip_txt
+
+    def handle_data(self, data):
+        if self._in_title:
+            self._cur_title.append(data)
+        elif self._in_snippet:
+            self._cur_snippet.append(data)
+
+
+def search_web(query: str, max_results: int = 5) -> list[dict]:
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    results: list[dict] = []
+
+    for method in ("post", "get"):
+        try:
+            if method == "post":
+                resp = requests.post(
+                    "https://html.duckduckgo.com/html/",
+                    data={"q": query, "kl": "in-en"},
+                    headers=headers,
+                    timeout=12,
+                )
+            else:
+                resp = requests.get(
+                    "https://html.duckduckgo.com/html/",
+                    params={"q": query, "kl": "in-en"},
+                    headers=headers,
+                    timeout=12,
+                )
+            if resp.status_code == 200 and "anomaly-modal" not in resp.text.lower():
+                parser = _DDGParser()
+                parser.feed(resp.text)
+                for item in parser.results:
+                    if "duckduckgo.com" in item["url"]:
+                        continue
+                    results.append(item)
+                    if len(results) >= max_results:
+                        return results
+                if results:
+                    return results
+        except Exception:
+            pass
+
     try:
-        r = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=5)
-        if r.status_code == 200:
-            items = r.json().get("data", [])
-            ids = [
-                m.get("id")
-                for m in items
-                if m.get("id")
-                and not any(skip in m.get("id").lower() for skip in ["whisper", "guard", "tts", "playai", "embed", "allam"])
-            ]
-            if ids:
-                _MODEL_CACHE["models"] = ids
-                _MODEL_CACHE["ts"] = now
-                return ids
+        ddg_json = requests.get(
+            "https://api.duckduckgo.com/",
+            params={"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"},
+            headers={"User-Agent": headers["User-Agent"]},
+            timeout=10,
+        )
+        if ddg_json.status_code == 200:
+            payload = ddg_json.json()
+            if payload.get("AbstractText"):
+                results.append({
+                    "title": payload.get("Heading") or query,
+                    "url": payload.get("AbstractURL") or "https://duckduckgo.com",
+                    "snippet": payload.get("AbstractText"),
+                })
+            for topic in payload.get("RelatedTopics", [])[:max_results]:
+                if isinstance(topic, dict) and topic.get("Text"):
+                    results.append({
+                        "title": topic.get("Text")[:65],
+                        "url": topic.get("FirstURL") or "https://duckduckgo.com",
+                        "snippet": topic.get("Text"),
+                    })
+            if results:
+                return results[:max_results]
     except Exception:
         pass
-    return []
+
+    return results[:max_results]
 
 
-def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
-    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
-        return "GROQ_API_KEY set cheyyaledu.", ""
-
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json",
-    }
-
-    candidates = [
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant",
-        "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
-    ]
-    for m in get_available_models(headers):
-        if m not in candidates:
-            candidates.append(m)
-
-    last_err = ""
-    for model_name in candidates[:4]:
-        try:
-            r = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers=headers,
-                json={
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": system_msg},
-                        {"role": "user", "content": user_msg},
-                    ],
-                    "temperature": 0.4,
-                },
-                timeout=18,
-            )
-            if r.status_code == 200:
-                data = r.json()
-                reply = data["choices"][0]["message"]["content"].strip()
-                return reply, model_name
-            last_err = f"({model_name} -> {r.status_code}): {r.text[:160]}"
-            if r.status_code not in (400, 404):
-                return f"Groq API Error {last_err}", ""
-        except Exception as e:
-            last_err = f"({model_name}): {e}"
-
-    return f"Groq Request Failed {last_err}", ""
-
-
-def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: str) -> tuple[str, str]:
-    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
-        return "GROQ_API_KEY set cheyyaledu.", ""
-
-    mime = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
-    b64_img = base64.b64encode(img_bytes).decode("utf-8")
-    data_url = f"data:{mime};base64,{b64_img}"
-
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    vision_models = [
-        "meta-llama/llama-4-scout-17b-16e-instruct",
-        "meta-llama/llama-4-maverick-17b-128e-instruct",
-    ]
-    for m in vision_models:
-        try:
-            r = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers=headers,
-                json={
-                    "model": m,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": "You are QueryMind AI. Analyze the uploaded image clearly and provide concise bullet points covering key details, text (if any), and insights.",
-                        },
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": user_prompt},
-                                {"type": "image_url", "image_url": {"url": data_url}},
-                            ],
-                        },
-                    ],
-                    "temperature": 0.4,
-                },
-                timeout=20,
-            )
-            if r.status_code == 200:
-                reply = r.json()["choices"][0]["message"]["content"].strip()
-                return reply, m
-        except Exception:
-            pass
-
-    return call_groq(
-        "You are QueryMind AI. The user uploaded an image file; respond helpfully in bullet points explaining what details they can share or ask about.",
-        f"Uploaded image ({ext}) with instruction: {user_prompt}",
-    )
-
-
-def _plan_photo_search(query: str) -> tuple[str, str]:
-    cleaned = re.sub(
-        r"\b(image|images|photo|photos|picture|pictures|wallpaper|wallpapers|draw|pic|pics|show|me|please)\b",
-        " ",
-        query.lower(),
-    )
-    cleaned = re.sub(r"\s+", " ", cleaned).strip() or query.strip()
-    fallback_overlay = cleaned.title()[:32]
-
-    sys_msg = (
-        "Convert any user image request into valid JSON with keys: "
-        "'search_query' (2-4 visual photography keywords describing real scenes/objects for photo search) and "
-        "'overlay' (short 1-4 word title/label to display over the image). "
-        "Return ONLY JSON."
-    )
-    raw, model_used = call_groq(sys_msg, query)
-    if model_used:
-        try:
-            m = re.search(r"\{.*\}", raw, re.DOTALL)
-            parsed = json.loads(m.group(0) if m else raw)
-            sq = str(parsed.get("search_query") or "").strip()
-            ov = str(parsed.get("overlay") or "").strip()[:32]
-            if sq:
-                return sq, (ov or fallback_overlay)
-        except Exception:
-            pass
-    return cleaned, fallback_overlay
-
-
-def _is_junk_photo_meta(text: str) -> bool:
-    low = (text or "").lower()
-    return any(bw in low for bw in BLOCKED_PHOTO_WORDS)
-
-
-def _direct_url_fallback(search_q: str, overlay: str, limit: int = 3) -> list[dict]:
-    digest = hashlib.md5(f"{search_q}-{random.randint(1, 999999)}".encode("utf-8")).hexdigest()[:10]
-    items: list[dict] = []
-    for i in range(limit):
-        seed_slug = urllib.parse.quote(f"{search_q}-{digest}-{i}")
-        u = f"https://picsum.photos/seed/{seed_slug}/800/500"
-        items.append({
-            "img_url": u,
-            "full_url": u,
-            "overlay_text": overlay,
-            "photographer": "Direct URL",
-            "alt": f"{overlay} {i + 1}",
-        })
-    return items[:limit]
-
-
-def search_direct_url_images(query: str, limit: int = 3) -> tuple[list[dict], str, str]:
-    limit = min(max(1, limit), 3)
-    search_q, overlay = _plan_photo_search(query)
-    photos_out: list[dict] = []
+def search_sources_images(query: str, limit: int = 4) -> list[dict]:
+    found: list[dict] = []
 
     try:
-        resp = requests.get(
+        wm = requests.get(
             "https://commons.wikimedia.org/w/api.php",
             params={
                 "action": "query",
                 "generator": "search",
-                "gsrsearch": search_q,
+                "gsrsearch": f"File:{query}",
                 "gsrnamespace": "6",
-                "gsrlimit": "12",
+                "gsrlimit": limit,
                 "prop": "imageinfo",
-                "iiprop": "url",
-                "iiurlwidth": "640",
+                "iiprop": "url|extmetadata",
+                "iiurlwidth": 800,
                 "format": "json",
             },
             headers={"User-Agent": "QueryMindAI/1.0"},
-            timeout=8,
+            timeout=10,
         )
-        if resp.status_code == 200:
-            pages = (resp.json().get("query") or {}).get("pages") or {}
-            for page in pages.values():
-                title_txt = (page.get("title") or "").replace("File:", "")
-                if _is_junk_photo_meta(title_txt):
-                    continue
-                ii = (page.get("imageinfo") or [{}])[0]
-                u = (ii.get("thumburl") or ii.get("url") or "").strip()
-                if not u or u.lower().endswith((".svg", ".pdf", ".tif", ".tiff", ".ogg", ".webm")):
-                    continue
-                photos_out.append({
-                    "img_url": u,
-                    "full_url": (ii.get("url") or u).strip(),
-                    "overlay_text": overlay,
-                    "photographer": "Direct URL",
-                    "alt": title_txt or search_q,
-                })
-                if len(photos_out) >= limit:
-                    break
+        if wm.status_code == 200:
+            pages = wm.json().get("query", {}).get("pages", {})
+            for p in pages.values():
+                title = (p.get("title") or "").replace("File:", "")
+                ii_list = p.get("imageinfo") or []
+                if ii_list:
+                    info = ii_list[0]
+                    img_u = info.get("thumburl") or info.get("url")
+                    page_u = info.get("descriptionurl") or f"https://commons.wikimedia.org/wiki/{urllib.parse.quote(p.get('title', ''))}"
+                    if img_u and img_u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                        found.append({
+                            "source": "Wikipedia / Wikimedia",
+                            "title": title,
+                            "img_url": img_u,
+                            "page_url": page_u,
+                        })
     except Exception:
         pass
 
-    if len(photos_out) < limit:
-        needed = limit - len(photos_out)
-        photos_out.extend(_direct_url_fallback(search_q, overlay, limit=needed))
+    pin_hits = search_web(f"site:pinterest.com {query}", max_results=2)
+    for h in pin_hits:
+        found.append({
+            "source": "Pinterest",
+            "title": h["title"],
+            "img_url": "",
+            "page_url": h["url"],
+        })
 
-    return photos_out[:limit], overlay, "Direct URL"
+    web_hits = search_web(f"{query} photo image", max_results=2)
+    for h in web_hits:
+        u = h["url"]
+        if any(u.lower().endswith(ext) for ext in (".jpg", ".jpeg", ".png", ".webp")):
+            found.append({
+                "source": "Internet",
+                "title": h["title"],
+                "img_url": u,
+                "page_url": u,
+            })
+        else:
+            found.append({
+                "source": "Internet",
+                "title": h["title"],
+                "img_url": "",
+                "page_url": u,
+            })
+
+    return found[:limit]
+
+
+def _is_rate_limit_image(img_bytes: bytes) -> bool:
+    if not img_bytes or len(img_bytes) < 500:
+        return True
+    head = img_bytes[:400].lower()
+    if b"<svg" in head or b"free limit reached" in head or b"busy right now" in head or (b"pollinations" in head and b"limit" in head):
+        return True
+    return False
+
+
+def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
+    clean_prompt = f"{prompt}, centered subject, high detail, crisp focus"
+    enc = urllib.parse.quote(clean_prompt)
+    key_param = f"&key={urllib.parse.quote(POLLINATIONS_API_KEY)}" if POLLINATIONS_API_KEY else ""
+    pollinations_url = (
+        f"https://image.pollinations.ai/prompt/{enc}"
+        f"?width=1024&height=768&seed={seed}&model=flux&nologo=true{key_param}"
+    )
+
+    for attempt in range(2):
+        try:
+            r = requests.get(pollinations_url, timeout=35)
+            ctype = r.headers.get("Content-Type", "").lower()
+            if r.status_code == 200 and ctype.startswith("image/") and not _is_rate_limit_image(r.content):
+                b64 = base64.b64encode(r.content).decode("utf-8")
+                return f"data:{ctype};base64,{b64}", "Pollinations Flux"
+        except Exception:
+            pass
+        if attempt == 0:
+            time.sleep(2.5)
+
+    if HF_TOKEN:
+        try:
+            hf_resp = requests.post(
+                "https://router.huggingface.co/hf-inference/models/black-forest-labs/FLUX.1-schnell",
+                headers={
+                    "Authorization": f"Bearer {HF_TOKEN}",
+                    "Content-Type": "application/json",
+                },
+                json={"inputs": clean_prompt},
+                timeout=45,
+            )
+            ctype = hf_resp.headers.get("Content-Type", "").lower()
+            if hf_resp.status_code == 200 and ctype.startswith("image/") and len(hf_resp.content) > 500:
+                b64 = base64.b64encode(hf_resp.content).decode("utf-8")
+                return f"data:{ctype};base64,{b64}", "Hugging Face FLUX.1-schnell"
+        except Exception:
+            pass
+
+    return None, "Pollinations free tier rate limit (1 image / ~45s) or server busy."
 
 
 TPL = """<!DOCTYPE html>
@@ -591,7 +577,7 @@ TPL = """<!DOCTYPE html>
     font-size: 14.5px;
     line-height: 1.6;
     color: #1f2937;
-    max-width: 94%;
+    max-width: 88%;
     word-wrap: break-word;
   }
   .msg-row.user .bubble {
@@ -627,94 +613,77 @@ TPL = """<!DOCTYPE html>
     padding: 0;
     color: inherit;
   }
-
-  /* Direct URL Photo Gallery (3 images) */
-  .img-gallery {
+  .ref-grid {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
     gap: 10px;
     margin-top: 10px;
-    width: 100%;
+    margin-bottom: 10px;
   }
-  .img-tile {
-    position: relative;
-    background: #0f172a;
+  .ref-card {
+    background: #f8fafc;
     border: 1px solid #e5e7eb;
     border-radius: 12px;
-    overflow: hidden;
-    cursor: pointer;
-    height: 165px;
+    padding: 8px;
+    font-size: 12.5px;
   }
-  .img-tile img {
+  .ref-card img {
     width: 100%;
-    height: 100%;
+    height: 130px;
     object-fit: cover;
+    border-radius: 8px;
+    margin-bottom: 6px;
     display: block;
   }
-  .img-overlay {
-    position: absolute;
-    inset: auto 0 0 0;
-    padding: 26px 10px 8px;
-    background: linear-gradient(to top, rgba(15, 23, 42, 0.9), rgba(15, 23, 42, 0));
-    color: #ffffff;
-    font-family: Georgia, 'Times New Roman', serif;
-    font-style: italic;
-    font-size: 14.5px;
-    font-weight: 700;
-    text-shadow: 0 2px 6px rgba(0, 0, 0, 0.75);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+  .ref-badge {
+    display: inline-block;
+    font-size: 11px;
+    font-weight: 600;
+    color: #1d4ed8;
+    background: #eff6ff;
+    padding: 2px 7px;
+    border-radius: 999px;
+    margin-bottom: 4px;
   }
-
-  /* Lightbox Modal */
-  .lightbox {
-    display: none;
-    position: fixed;
-    inset: 0;
-    background: rgba(15, 23, 42, 0.82);
-    z-index: 200;
-    align-items: center;
-    justify-content: center;
-    padding: 20px;
+  .ref-title {
+    color: #111827;
+    font-weight: 600;
+    display: block;
+    text-decoration: none;
+    margin-top: 2px;
+    word-break: break-word;
   }
-  .lightbox.open { display: flex; }
-  .lightbox-card {
-    background: #ffffff;
+  .ref-title:hover { text-decoration: underline; }
+  .gen-img-box {
+    margin-top: 10px;
+    background: #f8fafc;
+    border: 1px solid #e5e7eb;
     border-radius: 14px;
     padding: 12px;
-    max-width: 720px;
-    width: 100%;
-    box-shadow: 0 20px 45px rgba(0, 0, 0, 0.35);
+    max-width: 480px;
   }
-  .lightbox-card img {
+  .gen-img-box img {
     width: 100%;
-    max-height: 70vh;
-    object-fit: contain;
     border-radius: 10px;
     display: block;
-    background: #0f172a;
   }
-  .lightbox-footer {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    margin-top: 10px;
-    font-size: 13px;
-    color: #1f2937;
-    font-weight: 600;
+  .img-status {
+    font-size: 12.5px;
+    color: #4b5563;
+    margin-top: 6px;
   }
-  .lightbox-close {
-    border: 1px solid #d1d5db;
-    background: #f8fafc;
-    color: #111827;
+  .retry-btn {
+    margin-top: 8px;
+    padding: 6px 12px;
     border-radius: 8px;
-    padding: 5px 12px;
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #1e293b;
     font-size: 12.5px;
     font-weight: 600;
     cursor: pointer;
   }
+  .retry-btn:hover { background: #f1f5f9; }
 
   /* Pill Input Bar + Inside Mic + Plus Popover + File Chip */
   .input-wrap {
@@ -875,23 +844,12 @@ TPL = """<!DOCTYPE html>
     .hero-banner { padding: 20px 18px; border-radius: 16px; }
     .hero-title { font-size: 21px; }
     .hero-sub { font-size: 12.5px; }
-    .img-gallery { grid-template-columns: repeat(2, 1fr); }
   }
 </style>
 </head>
 <body>
 
 <div id="overlay" class="overlay" onclick="toggleSidebar()"></div>
-
-<div id="lightbox" class="lightbox" onclick="closeLightbox()">
-  <div class="lightbox-card" onclick="event.stopPropagation()">
-    <img id="lightboxImg" src="" alt="">
-    <div class="lightbox-footer">
-      <span id="lightboxCaption"></span>
-      <button type="button" class="lightbox-close" onclick="closeLightbox()">✕ Close</button>
-    </div>
-  </div>
-</div>
 
 <aside id="sidebar" class="sidebar">
   <div>
@@ -935,7 +893,7 @@ TPL = """<!DOCTYPE html>
   <div class="container">
     <div class="hero-banner">
       <div class="hero-title">🧠 QueryMind AI</div>
-      <div class="hero-sub">Groq LLM • Direct Answers • Docs (PDF/DOCX/PPTX/IMG/TXT) • Disease Check • Images</div>
+      <div class="hero-sub">Groq LLM • Live Web Search • Docs (PDF/DOCX/PPTX/IMG/TXT) • Disease Check • Images</div>
     </div>
 
     <div class="divider"></div>
@@ -957,23 +915,25 @@ TPL = """<!DOCTYPE html>
         <div class="msg-row">
           <div class="bot-icon">🧠</div>
           <div class="bubble">
-            {% if m.text %}
             <div class="md-body raw-md">{{ m.text }}</div>
-            {% endif %}
 
-            {% if m.gallery %}
-            <div class="img-gallery">
-              {% for g in m.gallery[:3] %}
-              <div class="img-tile" onclick="openLightbox('{{ g.full_url }}', '{{ g.overlay_text }}')">
-                <img
-                  src="{{ g.img_url }}"
-                  alt="{{ g.alt }}"
-                  loading="lazy"
-                  onerror="this.parentElement.remove();"
-                >
-                <div class="img-overlay">{{ g.overlay_text }}</div>
+            {% if m.web_images %}
+            <div class="ref-grid">
+              {% for item in m.web_images %}
+              <div class="ref-card">
+                <span class="ref-badge">{{ item.source }}</span>
+                {% if item.img_url %}
+                <img src="{{ item.img_url }}" alt="{{ item.title }}" loading="lazy" onerror="this.style.display='none'">
+                {% endif %}
+                <a class="ref-title" href="{{ item.page_url }}" target="_blank" rel="noopener noreferrer">{{ item.title }} ↗</a>
               </div>
               {% endfor %}
+            </div>
+            {% endif %}
+
+            {% if m.img_prompt %}
+            <div class="gen-img-box" data-prompt="{{ m.img_prompt }}" data-seed="{{ m.img_seed }}">
+              <div class="img-status">Generating AI image (with auto-retry &amp; fallback)...</div>
             </div>
             {% endif %}
           </div>
@@ -991,9 +951,10 @@ TPL = """<!DOCTYPE html>
       <div id="plusMenu" class="plus-menu">
         <button type="button" class="plus-item" onclick="triggerFileUpload()">📎 Upload File (PDF/DOCX/PPTX/PNG/JPG/TXT)</button>
         <button type="button" class="plus-item" onclick="selectTool('Disease prediction check: I have fever, cough, and body ache for 2 days. Possible conditions and precautions?')">🩺 Disease Prediction</button>
-        <button type="button" class="plus-item" onclick="selectTool('nature landscape images')">🖼️ Search Photos</button>
+        <button type="button" class="plus-item" onclick="selectTool('Good night image with glowing moon and stars')">🖼️ Image (Wiki / Pinterest / AI)</button>
         <button type="button" class="plus-item" onclick="selectTool('Write Python code for a simple Flask route')">💻 Write Code</button>
         <button type="button" class="plus-item" onclick="selectTool('current time and date')">🕒 Current Time &amp; Date</button>
+        <button type="button" class="plus-item" onclick="selectTool('Latest AI news today')">🌐 Web Search</button>
       </div>
 
       <form class="input-bar" method="POST" action="/" enctype="multipart/form-data">
@@ -1013,14 +974,6 @@ TPL = """<!DOCTYPE html>
   let recognition = null;
   let isListening = false;
 
-  function openLightbox(url, caption) {
-    document.getElementById('lightboxImg').src = url;
-    document.getElementById('lightboxCaption').textContent = caption;
-    document.getElementById('lightbox').classList.add('open');
-  }
-  function closeLightbox() {
-    document.getElementById('lightbox').classList.remove('open');
-  }
   function toggleVoiceInput() {
     const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
     const btn = document.getElementById('micBtn');
@@ -1104,12 +1057,42 @@ TPL = """<!DOCTYPE html>
       menu.classList.remove('open');
     }
   });
+  async function loadGeneratedBox(box) {
+    const prompt = box.getAttribute('data-prompt');
+    const seed = box.getAttribute('data-seed') || String(Math.floor(Math.random() * 999999));
+    box.innerHTML = '<div class="img-status">⏳ Generating AI visual...</div>';
+    try {
+      const res = await fetch('/api/image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ prompt, seed })
+      });
+      const data = await res.json();
+      if (data.ok && data.image_data_url) {
+        box.innerHTML = `
+          <img src="${data.image_data_url}" alt="Generated Visual">
+          <div class="img-status">Generated via ${data.provider}</div>
+        `;
+      } else {
+        box.innerHTML = `
+          <div class="img-status">⚠️ ${data.reason || 'AI image service busy right now.'}</div>
+          <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
+        `;
+      }
+    } catch (err) {
+      box.innerHTML = `
+        <div class="img-status">⚠️ Network error while loading image.</div>
+        <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
+      `;
+    }
+  }
   document.addEventListener('DOMContentLoaded', () => {
     if (window.marked) {
       document.querySelectorAll('.raw-md').forEach(el => {
         el.innerHTML = marked.parse(el.textContent);
       });
     }
+    document.querySelectorAll('.gen-img-box').forEach(box => loadGeneratedBox(box));
     const feed = document.getElementById('chatFeed');
     if (feed) feed.scrollTop = feed.scrollHeight;
   });
@@ -1118,29 +1101,143 @@ TPL = """<!DOCTYPE html>
 </html>"""
 
 
+def get_available_models(headers: dict) -> list:
+    try:
+        r = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=15)
+        if r.status_code == 200:
+            items = r.json().get("data", [])
+            ids = [m.get("id") for m in items if m.get("id")]
+            return [
+                mid for mid in ids
+                if not any(skip in mid.lower() for skip in ["whisper", "guard", "tts", "playai", "embed", "allam"])
+            ]
+    except Exception:
+        pass
+    return []
+
+
+def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
+    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
+        return "GROQ_API_KEY set cheyyaledu.", ""
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    candidates = [
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+    ]
+    available = get_available_models(headers)
+    for m in available:
+        if m not in candidates:
+            candidates.append(m)
+
+    last_err = ""
+    for model_name in candidates[:6]:
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": model_name,
+                    "messages": [
+                        {"role": "system", "content": system_msg},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "temperature": 0.4,
+                },
+                timeout=30,
+            )
+            if r.status_code == 200:
+                data = r.json()
+                reply = data["choices"][0]["message"]["content"].strip()
+                return reply, model_name
+            last_err = f"({model_name} -> {r.status_code}): {r.text[:200]}"
+            if r.status_code not in (400, 404):
+                return f"Groq API Error {last_err}", ""
+        except Exception as e:
+            last_err = f"({model_name}): {e}"
+
+    return f"Groq Request Failed {last_err}", ""
+
+
+def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: str) -> tuple[str, str]:
+    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
+        return "GROQ_API_KEY set cheyyaledu.", ""
+
+    mime = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
+    b64_img = base64.b64encode(img_bytes).decode("utf-8")
+    data_url = f"data:{mime};base64,{b64_img}"
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    vision_models = [
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "meta-llama/llama-4-maverick-17b-128e-instruct",
+    ]
+    for m in vision_models:
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": m,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "You are QueryMind AI. Analyze the uploaded image clearly and provide concise bullet points covering key details, text (if any), and insights.",
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": user_prompt},
+                                {"type": "image_url", "image_url": {"url": data_url}},
+                            ],
+                        },
+                    ],
+                    "temperature": 0.4,
+                },
+                timeout=35,
+            )
+            if r.status_code == 200:
+                reply = r.json()["choices"][0]["message"]["content"].strip()
+                return reply, m
+        except Exception:
+            pass
+
+    return call_groq(
+        "You are QueryMind AI. The user uploaded an image file; respond helpfully in bullet points explaining what details they can share or ask about.",
+        f"Uploaded image ({ext}) with instruction: {user_prompt}",
+    )
+
+
 @app.route("/api/image", methods=["POST"])
 def api_image():
     payload = request.get_json(silent=True) or {}
-    q = (payload.get("prompt") or "").strip()
-    if not q:
-        return jsonify({"ok": False, "images": []}), 400
-    photos, overlay, source = search_direct_url_images(q, limit=3)
-    return jsonify({"ok": True, "images": photos[:3], "overlay": overlay, "source": source})
+    prompt = (payload.get("prompt") or "").strip()
+    if not prompt:
+        return jsonify({"ok": False, "reason": "Missing image prompt."}), 400
+    try:
+        seed = int(payload.get("seed") or random.randint(1, 999999))
+    except Exception:
+        seed = random.randint(1, 999999)
+
+    data_url, info = fetch_image_with_fallback(prompt, seed)
+    if data_url:
+        return jsonify({"ok": True, "image_data_url": data_url, "provider": info})
+    return jsonify({"ok": False, "reason": info})
 
 
 @app.route("/", methods=["GET", "POST"])
 def home():
-    try:
-        messages = session.get("messages", [])
-        if not isinstance(messages, list):
-            messages = []
-        recent_titles = session.get("recent_titles", [])
-        if not isinstance(recent_titles, list):
-            recent_titles = []
-    except Exception:
-        session.clear()
-        messages = []
-        recent_titles = []
+    messages = session.get("messages", [])
+    recent_titles = session.get("recent_titles", [])
 
     if request.method == "POST":
         q = (request.form.get("prompt") or "").strip()
@@ -1188,7 +1285,7 @@ def home():
                         "text": f"Error reading **{fname}**: {e}",
                     })
 
-            session["messages"] = messages[-6:]
+            session["messages"] = messages[-20:]
             session["recent_titles"] = recent_titles
 
         elif q:
@@ -1201,7 +1298,7 @@ def home():
             is_disease_q = any(w in q_lower for w in ["disease prediction", "predict disease", "symptoms", "fever", "cough", "pain", "infection", "diagnosis", "health check"])
             is_img = any(
                 w in q_lower
-                for w in ["image", "images", "photo", "photos", "picture", "pictures", "wallpaper", "wallpapers", "draw", "pic", "pics", "greeting", "scenery", "art"]
+                for w in ["image", "images", "photo", "picture", "wallpaper", "draw", "pic", "greeting", "scenery", "art", "pinterest", "wikipedia", "generate image", "create image"]
             )
 
             if is_time_q and not is_img:
@@ -1221,36 +1318,57 @@ def home():
                 tag = f"\n\n*[Disease Prediction & Triage • Model: {model_used}]*" if model_used else ""
                 messages.append({"role": "assistant", "text": f"{ans}{tag}"})
             elif is_img:
-                gallery, overlay, source = search_direct_url_images(q, limit=3)
-                if gallery:
-                    messages.append({
-                        "role": "assistant",
-                        "text": f"**{overlay}** photos for *{q}*:",
-                        "gallery": gallery[:3],
-                        "source": source,
-                    })
-                else:
-                    messages.append({
-                        "role": "assistant",
-                        "text": f"No matching photos found right now for **{q}**.",
-                    })
-            else:
-                ist_now = get_current_ist_str()
                 sys_prompt = (
-                    f"You are QueryMind AI, a helpful, direct AI assistant. "
-                    f"Current date and time in India (IST) is {ist_now}. "
-                    "Answer the user's question directly, accurately, and clearly without extra web search suggestions or filler. "
-                    "Respond in English unless the user explicitly asks in another language. "
-                    "Use clean Markdown formatting and fenced code blocks (```language) whenever providing code."
+                    "Convert the user's request into a single, vivid, concise English image generation prompt "
+                    "(20-30 words). Focus on clean composition, rich lighting, and clear details. "
+                    "Do not add text overlays unless explicitly asked. Output ONLY the prompt text."
                 )
-                ans, model_used = call_groq(sys_prompt, q)
-                tag = f"\n\n*[Model: {model_used}]*" if model_used else ""
+                enhanced_prompt, model_used = call_groq(sys_prompt, q)
+                if not model_used:
+                    enhanced_prompt = q
+                seed = random.randint(1, 999999)
+                ref_items = search_sources_images(q, limit=4)
                 messages.append({
                     "role": "assistant",
-                    "text": f"{ans}{tag}",
+                    "text": f"**Wikipedia / Pinterest / Internet Results + AI Visual Prompt:** {enhanced_prompt}",
+                    "web_images": ref_items,
+                    "img_prompt": enhanced_prompt,
+                    "img_seed": seed,
+                })
+            else:
+                ist_now = get_current_ist_str()
+                web_hits = search_web(q, max_results=5)
+                if web_hits:
+                    context_lines = []
+                    source_links = []
+                    for i, h in enumerate(web_hits, start=1):
+                        context_lines.append(
+                            f"[{i}] {h['title']}\nURL: {h['url']}\nSnippet: {h['snippet']}"
+                        )
+                        source_links.append(f"[{h['title']}]({h['url']})")
+                    web_context = "\n\n".join(context_lines)
+                    sources_md = "\n\n**Sources:** " + " • ".join(source_links[:3])
+                else:
+                    web_context = "No live web snippets returned."
+                    sources_md = ""
+
+                sys_prompt = (
+                    f"You are QueryMind AI, a helpful assistant grounded in web search results. "
+                    f"Current date and time in India (IST) is {ist_now}. "
+                    "Use the provided Web Search Results as your primary factual source so answers reflect up-to-date information from the web. "
+                    "If web results don't cover part of the question, state clearly what is not in the results rather than guessing. "
+                    "Respond in English unless the user explicitly asks in another language. "
+                    "Use clean Markdown formatting and fenced code blocks (```language) whenever providing code.\n\n"
+                    f"Web Search Results:\n{web_context}"
+                )
+                ans, model_used = call_groq(sys_prompt, q)
+                tag = f"\n\n*[Model: {model_used} • Web Search]*" if model_used else ""
+                messages.append({
+                    "role": "assistant",
+                    "text": f"{ans}{sources_md}{tag}",
                 })
 
-            session["messages"] = messages[-6:]
+            session["messages"] = messages[-20:]
             session["recent_titles"] = recent_titles
 
     return render_template_string(TPL, messages=messages, recent_titles=recent_titles)
@@ -1285,12 +1403,6 @@ def export_chat():
         mimetype="text/markdown",
         headers={"Content-Disposition": "attachment;filename=querymind_chat.md"},
     )
-
-
-@app.errorhandler(500)
-def handle_500(err):
-    session.clear()
-    return redirect(url_for("home"))
 
 
 if __name__ == "__main__":
