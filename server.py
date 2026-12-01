@@ -102,7 +102,7 @@ def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
     }
     models = [
         "black-forest-labs/FLUX.1-schnell",
-        "stabilityai/stable-diffusion-xl-base-1.0",
+        "stabilityai/stable-diffusion-3.5-large-turbo",
     ]
     last_reason = "Hugging Face image service busy right now."
 
@@ -118,12 +118,14 @@ def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
             if hf_resp.status_code == 200 and ctype.startswith("image/") and len(hf_resp.content) > 500:
                 b64 = base64.b64encode(hf_resp.content).decode("utf-8")
                 return f"data:{ctype};base64,{b64}", f"Hugging Face ({model_id.split('/')[-1]})"
+            if hf_resp.status_code == 410:
+                last_reason = f"{model_id.split('/')[-1]} endpoint returned 410 (retired)."
+                continue
             last_reason = f"{model_id.split('/')[-1]} returned status {hf_resp.status_code}."
         except Exception as e:
             last_reason = f"Request error: {e}"
 
     return None, f"{last_reason} Tap Retry AI Image."
-
 
 TPL = """<!DOCTYPE html>
 <html lang="en">
