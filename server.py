@@ -110,7 +110,6 @@ def call_groq_safe(
     preferred_models: list[str] | None = None,
     max_tokens: int | None = None,
 ) -> tuple[str, str]:
-    """Call Groq safely with JSON fallback and automatic model fallback"""
     if not GROQ_API_KEY:
         return "GROQ_API_KEY is not set in environment variables.", ""
 
@@ -210,7 +209,6 @@ def _get_wiki_topics_for_query(query: str) -> list[str]:
 
 
 def fetch_wikipedia_images(topics: list[str], limit: int = 4) -> list[str]:
-    """Fetch official images directly from Wikipedia REST/Action APIs"""
     found = []
     for topic in topics:
         if not topic or not topic.strip():
@@ -240,7 +238,6 @@ def fetch_wikipedia_images(topics: list[str], limit: int = 4) -> list[str]:
 
 
 def fetch_wikipedia_summary(topic: str) -> tuple[str, list]:
-    """Fetch both text summary and official image from Wikipedia API"""
     if not topic:
         return "", []
     try:
@@ -264,78 +261,7 @@ def fetch_wikipedia_summary(topic: str) -> tuple[str, list]:
         return "", []
 
 
-def _overlay_greeting_on_image(url: str, banner_text: str) -> str:
-    """Download an image and render a clean banner automatically using Pillow when requested"""
-    if not banner_text or not url or url.startswith("data:"):
-        return url
-    try:
-        from PIL import Image, ImageDraw, ImageFont
-
-        req = urllib.request.Request(url, headers={"User-Agent": "QueryMindAI/1.0"})
-        with urllib.request.urlopen(req, timeout=5) as resp:
-            raw = resp.read()
-
-        img = Image.open(io.BytesIO(raw)).convert("RGBA")
-        if max(img.size) > 720:
-            img.thumbnail((720, 720), Image.Resampling.LANCZOS)
-
-        w, h = img.size
-        overlay = Image.new("RGBA", (w, h), (0, 0, 0, 0))
-        draw = ImageDraw.Draw(overlay)
-
-        font_size = max(18, min(w // 12, 42))
-        font = None
-        for fname in ("arialbd.ttf", "DejaVuSans-Bold.ttf", "arial.ttf"):
-            try:
-                font = ImageFont.truetype(fname, font_size)
-                break
-            except Exception:
-                continue
-        if font is None:
-            font = ImageFont.load_default()
-
-        bbox = draw.textbbox((0, 0), banner_text, font=font)
-        tw, th = bbox[2] - bbox[0], bbox[3] - bbox[1]
-        pad_x, pad_y = max(14, w // 36), max(8, h // 55)
-        box_w = min(w - 16, tw + pad_x * 2)
-        box_h = th + pad_y * 2
-        box_x = max(8, (w - box_w) // 2)
-        box_y = max(10, h - box_h - max(12, h // 22))
-
-        draw.rounded_rectangle(
-            [box_x, box_y, box_x + box_w, box_y + box_h],
-            radius=14,
-            fill=(15, 23, 42, 195),
-            outline=(255, 223, 0, 235),
-            width=2,
-        )
-        tx = box_x + (box_w - tw) // 2 - bbox[0]
-        ty = box_y + (box_h - th) // 2 - bbox[1]
-        draw.text((tx + 2, ty + 2), banner_text, fill=(0, 0, 0, 220), font=font)
-        draw.text((tx, ty), banner_text, fill=(255, 235, 130, 255), font=font)
-
-        composed = Image.alpha_composite(img, overlay).convert("RGB")
-        buf = io.BytesIO()
-        composed.save(buf, format="JPEG", quality=85)
-        b64_str = base64.b64encode(buf.getvalue()).decode("utf-8")
-        return f"data:image/jpeg;base64,{b64_str}"
-    except Exception:
-        return url
-
-
-def _apply_auto_image_banners(query: str, urls: list[str]) -> list[str]:
-    q_low = (query or "").strip().lower()
-    if "with " in q_low and " on photo" in q_low:
-        m = re.search(r"\bwith\s+(.+?)\s+on\s+photo", q_low)
-        if m:
-            label = m.group(1).strip().title()
-            if label and urls:
-                return [_overlay_greeting_on_image(u, label) for u in urls]
-    return urls
-
-
 def search_internet(query: str, wiki_topic: str = "", limit: int = 6) -> dict:
-    """Fetch live web snippets, sports scores/news, and images directly from DDGS & Wikipedia"""
     web_results = []
     image_urls = []
     q_low = (query or "").lower()
@@ -394,12 +320,11 @@ def search_internet(query: str, wiki_topic: str = "", limit: int = 6) -> dict:
         if wiki_imgs:
             image_urls = wiki_imgs
 
-    final_images = _apply_auto_image_banners(query, image_urls[:limit])
-    return {"snippets": "\n".join(web_results), "images": final_images}
+    return {"snippets": "\n".join(web_results), "images": image_urls[:limit]}
 
 
 def generate_web_answer(question: str, snippets: str) -> tuple[str, str]:
-    today_str = get_ist_now().strftime("%A, %B %d, %Y at %I:%M %p IST")
+    today_str = get_current_ist_str()
     q_low = (question or "").lower()
     is_image_query = any(w in q_low for w in ["image", "images", "photo", "photos", "picture", "pictures", "wallpaper", "wallpapers", "pic"])
     is_sports_query = any(w in q_low for w in ["cricket", "score", "scores", "match", "ipl", "t20", "odi", "test", "world cup", "vs", "football"])
@@ -1352,12 +1277,15 @@ TPL = """<!DOCTYPE html>
 
 @app.route("/api/image", methods=["POST"])
 def api_image():
-    payload = request.get_json(silent=True) or {}
-    q = (payload.get("prompt") or "").strip()
-    if not q:
-        return jsonify({"ok": False, "images": []}), 400
-    res = search_internet(q, limit=6)
-    return jsonify({"ok": True, "images": res.get("images") or []})
+    try:
+        payload = request.get_json(silent=True) or {}
+        q = (payload.get("prompt") or "").strip()
+        if not q:
+            return jsonify({"ok": False, "images": []}), 400
+        res = search_internet(q, limit=6)
+        return jsonify({"ok": True, "images": res.get("images") or []})
+    except Exception as e:
+        return jsonify({"ok": False, "images": [], "error": str(e)})
 
 
 @app.route("/", methods=["GET", "POST"])
@@ -1375,25 +1303,25 @@ def home():
         recent_titles = []
 
     if request.method == "POST":
-        q = (request.form.get("prompt") or "").strip()
-        up_file = request.files.get("upload_file")
-        fname = (up_file.filename or "").strip() if up_file else ""
-        ext = os.path.splitext(fname.lower())[1] if fname else ""
-        has_file = bool(up_file and fname and ext in ALLOWED_EXTS)
+        try:
+            q = (request.form.get("prompt") or "").strip()
+            up_file = request.files.get("upload_file")
+            fname = (up_file.filename or "").strip() if up_file else ""
+            ext = os.path.splitext(fname.lower())[1] if fname else ""
+            has_file = bool(up_file and fname and ext in ALLOWED_EXTS)
 
-        if has_file:
-            user_prompt = q or "Summarize this file in clear bullet points"
-            messages.append({"role": "user", "text": f"📎 **{fname}**\n{user_prompt}"})
-            if len(messages) == 1:
-                recent_titles = ([f"File: {fname[:22]}"] + recent_titles)[:5]
+            if has_file:
+                user_prompt = q or "Summarize this file in clear bullet points"
+                messages.append({"role": "user", "text": f"📎 **{fname}**\n{user_prompt}"})
+                if len(messages) == 1:
+                    recent_titles = ([f"File: {fname[:22]}"] + recent_titles)[:5]
 
-            if ext in (".png", ".jpg", ".jpeg"):
-                img_bytes = up_file.read()
-                ans, model_used = analyze_uploaded_image_with_groq(img_bytes, ext, user_prompt)
-                tag = f"\n\n*[Image Analysis • Model: {model_used}]*" if model_used else ""
-                messages.append({"role": "assistant", "text": f"{ans}{tag}"})
-            else:
-                try:
+                if ext in (".png", ".jpg", ".jpeg"):
+                    img_bytes = up_file.read()
+                    ans, model_used = analyze_uploaded_image_with_groq(img_bytes, ext, user_prompt)
+                    tag = f"\n\n*[Image Analysis • Model: {model_used}]*" if model_used else ""
+                    messages.append({"role": "assistant", "text": f"{ans}{tag}"})
+                else:
                     doc_text, meta_info = extract_document_text(up_file, ext)
                     if not doc_text.strip():
                         messages.append({"role": "assistant", "text": f"Could not extract text from **{fname}**."})
@@ -1405,63 +1333,64 @@ def home():
                         ans, model_used = call_groq_safe(prompt, json_mode=False, temperature=0.2, max_tokens=700)
                         tag = f"\n\n*[Summary • {meta_info} • Model: {model_used}]*" if model_used else ""
                         messages.append({"role": "assistant", "text": f"{ans}{tag}"})
-                except Exception as e:
-                    messages.append({"role": "assistant", "text": f"Error reading **{fname}**: {e}"})
 
-            session["messages"] = messages[-6:]
-            session["recent_titles"] = recent_titles
+                session["messages"] = messages[-6:]
+                session["recent_titles"] = recent_titles
 
-        elif q:
-            messages.append({"role": "user", "text": q})
-            if len(messages) == 1:
-                recent_titles = ([q[:28]] + recent_titles)[:5]
+            elif q:
+                messages.append({"role": "user", "text": q})
+                if len(messages) == 1:
+                    recent_titles = ([q[:28]] + recent_titles)[:5]
 
-            q_lower = q.lower()
-            is_time_q = any(
-                w in q_lower for w in ["current time", "current date", "what time", "what date", "today's date", "time now", "date now"]
-            )
-            is_disease_q = any(
-                w in q_lower for w in ["disease prediction", "predict disease", "symptoms", "fever", "cough", "pain", "infection", "diagnosis", "health check"]
-            )
-            is_img = any(
-                w in q_lower
-                for w in ["image", "images", "photo", "photos", "picture", "pictures", "wallpaper", "wallpapers", "draw", "pic", "pics", "greeting", "scenery", "art"]
-            )
-
-            if is_time_q and not is_img:
-                messages.append({"role": "assistant", "text": f"Current Date & Time (IST): **{get_current_ist_str()}**"})
-            elif is_disease_q and not is_img:
-                prompt = (
-                    "You are QueryMind AI Health Assistant. Analyze the symptoms clearly in bullet points: "
-                    "possible conditions, self-care precautions, when to see a doctor, and a brief note that this is informational only.\n\n"
-                    f"User Input: {q}"
+                q_lower = q.lower()
+                is_time_q = any(
+                    w in q_lower for w in ["current time", "current date", "what time", "what date", "today's date", "time now", "date now"]
                 )
-                ans, model_used = call_groq_safe(prompt, json_mode=False, temperature=0.2, max_tokens=700)
-                tag = f"\n\n*[Health Assistant • Model: {model_used}]*" if model_used else ""
-                messages.append({"role": "assistant", "text": f"{ans}{tag}"})
-            elif is_img:
-                web_res = search_internet(q, wiki_topic=_extract_core_subject(q), limit=6)
-                ans, _ = generate_web_answer(q, web_res.get("snippets") or "")
-                overlay_label = _extract_core_subject(q).title()[:30] or "Photo"
-                gallery = [{"img_url": u, "overlay_text": overlay_label} for u in (web_res.get("images") or [])]
-                messages.append({
-                    "role": "assistant",
-                    "text": ans,
-                    "gallery": gallery,
-                })
-            else:
-                today_str = get_current_ist_str()
-                prompt = (
-                    f"You are QueryMind AI, a helpful, direct AI assistant. Current exact local date and time is: {today_str}.\n"
-                    "Answer clearly and directly in English unless another language is requested.\n\n"
-                    f"User Question: {q}"
+                is_disease_q = any(
+                    w in q_lower for w in ["disease prediction", "predict disease", "symptoms", "fever", "cough", "pain", "infection", "diagnosis", "health check"]
                 )
-                ans, model_used = call_groq_safe(prompt, json_mode=False, temperature=0.2, max_tokens=600)
-                tag = f"\n\n*[Model: {model_used}]*" if model_used else ""
-                messages.append({"role": "assistant", "text": f"{ans}{tag}"})
+                is_img = any(
+                    w in q_lower
+                    for w in ["image", "images", "photo", "photos", "picture", "pictures", "wallpaper", "wallpapers", "draw", "pic", "pics", "greeting", "scenery", "art"]
+                )
 
+                if is_time_q and not is_img:
+                    messages.append({"role": "assistant", "text": f"Current Date & Time (IST): **{get_current_ist_str()}**"})
+                elif is_disease_q and not is_img:
+                    prompt = (
+                        "You are QueryMind AI Health Assistant. Analyze the symptoms clearly in bullet points: "
+                        "possible conditions, self-care precautions, when to see a doctor, and a brief note that this is informational only.\n\n"
+                        f"User Input: {q}"
+                    )
+                    ans, model_used = call_groq_safe(prompt, json_mode=False, temperature=0.2, max_tokens=700)
+                    tag = f"\n\n*[Health Assistant • Model: {model_used}]*" if model_used else ""
+                    messages.append({"role": "assistant", "text": f"{ans}{tag}"})
+                elif is_img:
+                    web_res = search_internet(q, wiki_topic=_extract_core_subject(q), limit=6)
+                    ans, _ = generate_web_answer(q, web_res.get("snippets") or "")
+                    overlay_label = _extract_core_subject(q).title()[:30] or "Photo"
+                    gallery = [{"img_url": u, "overlay_text": overlay_label} for u in (web_res.get("images") or [])]
+                    messages.append({
+                        "role": "assistant",
+                        "text": ans,
+                        "gallery": gallery,
+                    })
+                else:
+                    today_str = get_current_ist_str()
+                    prompt = (
+                        f"You are QueryMind AI, a helpful, direct AI assistant. Current exact local date and time is: {today_str}.\n"
+                        "Answer clearly and directly in English unless another language is requested.\n\n"
+                        f"User Question: {q}"
+                    )
+                    ans, model_used = call_groq_safe(prompt, json_mode=False, temperature=0.2, max_tokens=600)
+                    tag = f"\n\n*[Model: {model_used}]*" if model_used else ""
+                    messages.append({"role": "assistant", "text": f"{ans}{tag}"})
+
+                session["messages"] = messages[-6:]
+                session["recent_titles"] = recent_titles
+        except Exception as e:
+            messages.append({"role": "assistant", "text": f"Handled safely: {e}"})
             session["messages"] = messages[-6:]
-            session["recent_titles"] = recent_titles
 
     return render_template_string(TPL, messages=messages, recent_titles=recent_titles)
 
