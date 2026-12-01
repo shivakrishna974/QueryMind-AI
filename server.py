@@ -1,5 +1,6 @@
 import base64
 import io
+import math
 import os
 import random
 import time
@@ -23,7 +24,7 @@ except ImportError:
     Presentation = None
 
 try:
-    from PIL import Image, ImageDraw, ImageFilter, ImageFont
+    from PIL import Image, ImageDraw, ImageFilter
 except ImportError:
     Image = None
 
@@ -97,12 +98,50 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 12000) -> tup
 
 def _pick_palette(prompt_lower: str) -> tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]:
     if any(k in prompt_lower for k in ["evening", "sunset", "twilight", "dusk", "orange"]):
-        return (24, 18, 56), (234, 88, 12), (251, 191, 36)
+        return (28, 20, 66), (234, 88, 12), (253, 224, 71)
     if any(k in prompt_lower for k in ["night", "moon", "stars", "midnight"]):
-        return (8, 15, 38), (30, 58, 138), (125, 211, 252)
+        return (9, 16, 42), (30, 64, 175), (186, 230, 253)
     if any(k in prompt_lower for k in ["morning", "sunrise", "dawn", "nature", "forest", "green"]):
-        return (15, 68, 72), (16, 185, 129), (253, 224, 71)
-    return (15, 23, 42), (37, 99, 235), (56, 189, 248)
+        return (14, 74, 110), (16, 185, 129), (254, 240, 138)
+    return (15, 23, 42), (37, 99, 235), (125, 211, 252)
+
+
+def _draw_coffee_scene(draw: ImageDraw.ImageDraw, w: int, h: int, glow: tuple[int, int, int], rng: random.Random):
+    table_top = int(h * 0.66)
+    draw.rectangle((0, table_top, w, h), fill=(36, 22, 16))
+    draw.rectangle((0, table_top, w, table_top + 10), fill=(78, 48, 32))
+
+    cups = [int(w * 0.36), int(w * 0.60)]
+    for cx in cups:
+        cup_w, cup_h = 84, 68
+        left = cx - cup_w // 2
+        top = table_top - cup_h + 6
+        right = cx + cup_w // 2
+        bottom = table_top + 6
+
+        # Saucer
+        draw.ellipse((cx - 64, bottom - 4, cx + 64, bottom + 14), fill=(226, 232, 240))
+        # Handle
+        draw.arc((right - 10, top + 12, right + 24, bottom - 12), start=270, end=90, fill=(241, 245, 249), width=7)
+        # Mug body
+        draw.rounded_rectangle((left, top, right, bottom), radius=14, fill=(248, 250, 252))
+        # Coffee surface
+        draw.ellipse((left + 7, top + 3, right - 7, top + 19), fill=(69, 34, 16))
+
+        # Steam wisps
+        for s_idx in range(2):
+            pts = []
+            ox = cx - 12 + s_idx * 24 + rng.randint(-5, 5)
+            for step in range(18):
+                t = step / 17.0
+                py = top - 8 - t * 62
+                px = ox + math.sin(t * math.pi * 2 + s_idx) * 10
+                pts.append((px, py))
+            draw.line(pts, fill=(255, 255, 255), width=3)
+
+    # Warm glow over table
+    for rad in range(110, 20, -25):
+        draw.ellipse((w // 2 - rad, table_top - 45 - rad // 2, w // 2 + rad, table_top - 45 + rad // 2), outline=glow, width=2)
 
 
 def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
@@ -111,7 +150,8 @@ def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
 
     rng = random.Random(seed)
     w, h = 768, 432
-    c_top, c_mid, c_glow = _pick_palette(prompt.lower())
+    p_low = prompt.lower()
+    c_top, c_mid, c_glow = _pick_palette(p_low)
 
     img = Image.new("RGB", (w, h), c_top)
     draw = ImageDraw.Draw(img)
@@ -130,41 +170,28 @@ def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
             b = int(c_mid[2] + (c_glow[2] - c_mid[2]) * k)
         draw.line([(0, y), (w, y)], fill=(r, g, b))
 
-    sun_x = rng.randint(int(w * 0.28), int(w * 0.72))
-    sun_y = int(h * 0.56)
-    for rad in range(130, 15, -18):
-        alpha_factor = max(0.08, 1.0 - (rad / 150.0))
-        gr = min(255, int(c_glow[0] * alpha_factor + c_mid[0] * (1 - alpha_factor)))
-        gg = min(255, int(c_glow[1] * alpha_factor + c_mid[1] * (1 - alpha_factor)))
-        gb = min(255, int(c_glow[2] * alpha_factor + c_mid[2] * (1 - alpha_factor)))
-        draw.ellipse((sun_x - rad, sun_y - rad, sun_x + rad, sun_y + rad), fill=(gr, gg, gb))
+    has_coffee = any(k in p_low for k in ["coffee", "cup", "mug", "tea", "cafe"])
+    if has_coffee:
+        _draw_coffee_scene(draw, w, h, c_glow, rng)
+    else:
+        sun_x = rng.randint(int(w * 0.3), int(w * 0.7))
+        sun_y = int(h * 0.56)
+        for rad in range(120, 16, -20):
+            draw.ellipse((sun_x - rad, sun_y - rad, sun_x + rad, sun_y + rad), fill=c_glow)
+        for _ in range(28):
+            sx = rng.randint(12, w - 12)
+            sy = rng.randint(12, int(h * 0.42))
+            sr = rng.randint(1, 3)
+            draw.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill=(255, 255, 255))
+        horizon_y = int(h * 0.68)
+        pts = [(0, h)]
+        for x in range(0, w + 48, 48):
+            hy = horizon_y - rng.randint(12, 64)
+            pts.append((x, hy))
+        pts.append((w, h))
+        draw.polygon(pts, fill=(15, 20, 36))
 
-    for _ in range(36):
-        sx = rng.randint(10, w - 10)
-        sy = rng.randint(10, int(h * 0.45))
-        sr = rng.randint(1, 3)
-        draw.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill=(255, 255, 255))
-
-    horizon_y = int(h * 0.68)
-    pts = [(0, h)]
-    for x in range(0, w + 48, 48):
-        hy = horizon_y - rng.randint(10, 68)
-        pts.append((x, hy))
-    pts.append((w, h))
-    draw.polygon(pts, fill=(11, 15, 28))
-
-    img = img.filter(ImageFilter.GaussianBlur(radius=1.2))
-    draw = ImageDraw.Draw(img)
-
-    caption = prompt.strip().replace("\n", " ")
-    if len(caption) > 78:
-        caption = caption[:75].rstrip() + "..."
-
-    pad_x, pad_y = 22, h - 56
-    draw.rounded_rectangle((pad_x, pad_y, w - pad_x, h - 16), radius=10, fill=(10, 15, 28))
-    font = ImageFont.load_default()
-    draw.text((pad_x + 14, pad_y + 12), caption, fill=(248, 250, 252), font=font)
-
+    img = img.filter(ImageFilter.GaussianBlur(radius=1.0))
     buf = io.BytesIO()
     img.save(buf, format="PNG", optimize=True)
     b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
@@ -746,7 +773,7 @@ TPL = """<!DOCTYPE html>
       <div id="plusMenu" class="plus-menu">
         <button type="button" class="plus-item" onclick="triggerFileUpload()">📎 Upload File (PDF/DOCX/PPTX/PNG/JPG/TXT)</button>
         <button type="button" class="plus-item" onclick="selectTool('Disease prediction check: I have fever, cough, and body ache for 2 days. Possible conditions and precautions?')">🩺 Disease Prediction</button>
-        <button type="button" class="plus-item" onclick="selectTool('Good evening image with glowing sunset sky over calm water')">🖼️ Generate Image</button>
+        <button type="button" class="plus-item" onclick="selectTool('Good evening image with coffee cups seeing a sunset')">🖼️ Generate Image</button>
         <button type="button" class="plus-item" onclick="selectTool('Write Python code for a simple Flask route')">💻 Write Code</button>
         <button type="button" class="plus-item" onclick="selectTool('current time and date')">🕒 Current Time &amp; Date</button>
       </div>
