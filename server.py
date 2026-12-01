@@ -102,89 +102,98 @@ def _build_overlay_label(query: str, title: str) -> str:
         return "Good Night"
     if "birthday" in q_low:
         return "Happy Birthday"
-    clean_q = re.sub(r"\b(image|images|photo|photos|picture|pictures|wallpaper|draw|pic|pics|show|me|please)\b", "", q_low).strip()
+    clean_q = re.sub(
+        r"\b(image|images|photo|photos|picture|pictures|wallpaper|draw|pic|pics|show|me|please|with)\b",
+        "",
+        q_low,
+    ).strip()
     if clean_q:
         return clean_q.title()[:32]
     return (title or "Photo")[:32]
 
 
-def _is_logo_or_junk(url: str, query: str) -> bool:
-    u_low = url.lower()
-    q_low = query.lower()
-    junk_words = [
-        "logo", "brand", "emblem", "badge", "icon", "vector", "clipart",
-        "opel", "skoda", "jaguar", "honda", "toyota", "bmw", "audi", "mercedes",
-        "car-logo", "car_logo", "automotive", "symbol", "trademark"
-    ]
-    for jw in junk_words:
-        if jw in u_low and jw not in q_low:
-            return True
-    return False
+def _extract_clean_queries(query: str) -> list[str]:
+    q_low = query.lower().strip()
+    cleaned = re.sub(
+        r"\b(image|images|photo|photos|picture|pictures|wallpaper|wallpapers|draw|pic|pics|show|me|please|with|and|a|an|the|for|of|in)\b",
+        " ",
+        q_low,
+    )
+    cleaned = re.sub(r"\s+", " ", cleaned).strip()
+    queries: list[str] = []
+    if cleaned:
+        queries.append(cleaned)
+    words = [w for w in cleaned.split() if len(w) >= 3 and w != "good"]
+    for w in words[:3]:
+        if w not in queries:
+            queries.append(w)
+    if "evening" in q_low and "sunset" not in queries:
+        queries.append("sunset")
+    if not queries:
+        queries.append("sunset")
+    return queries[:3]
 
 
-def search_real_images(query: str, limit: int = 12) -> list[dict]:
-    search_q = query.strip()
-    if "image" not in search_q.lower() and "photo" not in search_q.lower():
-        search_q = f"{search_q} images"
-
-    headers = {
-        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
-        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
-        "Accept-Language": "en-US,en;q=0.9",
-    }
+def search_real_images(query: str, limit: int = 8) -> list[dict]:
+    search_queries = _extract_clean_queries(query)
+    overlay = _build_overlay_label(query, query)
+    headers = {"User-Agent": "QueryMindAI/1.0 (https://querymind-ai-h8i1.onrender.com)"}
+    blocked_exts = (".svg", ".tif", ".tiff", ".pdf", ".ogg", ".ogv", ".webm", ".wav", ".mp3", ".flac", ".djvu", ".gif")
+    junk_tokens = ("sunglasses", "glasses", "lottery", "logo", "brand", "emblem", "icon", "clipart", "vector")
 
     images_out: list[dict] = []
     seen_urls: set[str] = set()
 
-    try:
-        resp = requests.get(
-            "https://www.bing.com/images/search",
-            params={
-                "q": search_q,
-                "form": "HDRSC3",
-                "first": "1",
-                "count": "40",
-            },
-            headers=headers,
-            timeout=9,
-        )
-        if resp.status_code == 200 and resp.text:
-            html = resp.text
-            murls = re.findall(r"&quot;murl&quot;:&quot;(https?://[^&]+?)&quot;", html)
-            if not murls:
-                murls = re.findall(r'"murl"\s*:\s*"(https?://[^"]+?)"', html)
-
-            turls = re.findall(r"&quot;turl&quot;:&quot;(https?://[^&]+?)&quot;", html)
-            if not turls:
-                turls = re.findall(r'"turl"\s*:\s*"(https?://[^"]+?)"', html)
-
-            candidates = []
-            for idx, u in enumerate(murls):
-                clean_u = urllib.parse.unquote(u).strip()
-                thumb_u = urllib.parse.unquote(turls[idx]).strip() if idx < len(turls) else clean_u
-                candidates.append((clean_u, thumb_u))
-
-            for primary_u, fallback_u in candidates:
-                if not primary_u.startswith("http"):
+    for term in search_queries:
+        if len(images_out) >= limit:
+            break
+        try:
+            resp = requests.get(
+                "https://commons.wikimedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "generator": "search",
+                    "gsrsearch": term,
+                    "gsrnamespace": "6",
+                    "gsrlimit": 16,
+                    "prop": "imageinfo",
+                    "iiprop": "url",
+                    "iiurlwidth": 640,
+                    "format": "json",
+                },
+                headers=headers,
+                timeout=8,
+            )
+            if resp.status_code != 200:
+                continue
+            pages = (resp.json().get("query") or {}).get("pages") or {}
+            items: list[dict] = []
+            for page in pages.values():
+                raw_title = (page.get("title") or "").replace("File:", "")
+                clean_title = os.path.splitext(raw_title)[0].replace("_", " ").strip()
+                ii_list = page.get("imageinfo") or []
+                if not ii_list:
                     continue
-                if primary_u in seen_urls:
+                info = ii_list[0]
+                img_url = (info.get("thumburl") or info.get("url") or "").strip()
+                if not img_url or img_url in seen_urls:
                     continue
-                low_p = urllib.parse.urlparse(primary_u).path.lower()
-                if low_p.endswith((".svg", ".gif")):
+                low_path = urllib.parse.urlparse(img_url).path.lower()
+                if any(low_path.endswith(ext) for ext in blocked_exts):
                     continue
-                if _is_logo_or_junk(primary_u, query):
+                combined_check = f"{low_path} {clean_title.lower()}"
+                if any(jt in combined_check for jt in junk_tokens):
                     continue
-                seen_urls.add(primary_u)
-                images_out.append({
-                    "title": query.strip(),
-                    "overlay_text": _build_overlay_label(query, query),
-                    "img_url": primary_u,
-                    "fallback_url": fallback_u,
+                seen_urls.add(img_url)
+                items.append({
+                    "title": clean_title or term,
+                    "overlay_text": overlay,
+                    "img_url": img_url,
                 })
-                if len(images_out) >= limit:
-                    break
-    except Exception:
-        pass
+            random.shuffle(items)
+            images_out.extend(items[:4])
+        except Exception:
+            pass
 
     return images_out[:limit]
 
@@ -854,13 +863,12 @@ TPL = """<!DOCTYPE html>
             </div>
             <div class="img-gallery">
               {% for g in m.gallery %}
-              <div class="img-tile" onclick="openLightbox(this.querySelector('img').src, '{{ g.overlay_text }}')">
+              <div class="img-tile" onclick="openLightbox('{{ g.img_url }}', '{{ g.overlay_text }} — {{ g.title }}')">
                 <img
                   src="{{ g.img_url }}"
-                  data-fb="{{ g.fallback_url }}"
                   alt="{{ g.overlay_text }}"
                   loading="lazy"
-                  onerror="if(!this.dataset.tried && this.dataset.fb){this.dataset.tried='1';this.src=this.dataset.fb;}else{this.parentElement.style.display='none';}"
+                  onerror="this.parentElement.remove();"
                 >
                 <div class="img-overlay">{{ g.overlay_text }}</div>
               </div>
@@ -1230,7 +1238,7 @@ def home():
                 tag = f"\n\n*[Disease Prediction & Triage • Model: {model_used}]*" if model_used else ""
                 messages.append({"role": "assistant", "text": f"{ans}{tag}"})
             elif is_img:
-                gallery = search_real_images(q, limit=12)
+                gallery = search_real_images(q, limit=8)
                 if gallery:
                     messages.append({
                         "role": "assistant",
