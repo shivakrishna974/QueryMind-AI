@@ -22,12 +22,16 @@ try:
 except ImportError:
     Presentation = None
 
+try:
+    from PIL import Image, ImageDraw, ImageFilter, ImageFont
+except ImportError:
+    Image = None
+
 app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-secret-key-2026")
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB upload limit
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
@@ -91,41 +95,80 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 12000) -> tup
     return "", "Unsupported"
 
 
+def _pick_palette(prompt_lower: str) -> tuple[tuple[int, int, int], tuple[int, int, int], tuple[int, int, int]]:
+    if any(k in prompt_lower for k in ["evening", "sunset", "twilight", "dusk", "orange"]):
+        return (24, 18, 56), (234, 88, 12), (251, 191, 36)
+    if any(k in prompt_lower for k in ["night", "moon", "stars", "midnight"]):
+        return (8, 15, 38), (30, 58, 138), (125, 211, 252)
+    if any(k in prompt_lower for k in ["morning", "sunrise", "dawn", "nature", "forest", "green"]):
+        return (15, 68, 72), (16, 185, 129), (253, 224, 71)
+    return (15, 23, 42), (37, 99, 235), (56, 189, 248)
+
+
 def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
-    clean_prompt = f"{prompt}, centered subject, crisp focus, seed {seed}"
-    if not HF_TOKEN:
-        return None, "Running with GROQ_API_KEY only — visual prompt generated above."
+    if Image is None:
+        return None, "Pillow not installed."
 
-    headers = {
-        "Authorization": f"Bearer {HF_TOKEN}",
-        "Content-Type": "application/json",
-    }
-    models = [
-        "black-forest-labs/FLUX.1-schnell",
-        "stabilityai/stable-diffusion-3.5-large-turbo",
-    ]
-    last_reason = "Image service busy right now."
+    rng = random.Random(seed)
+    w, h = 768, 432
+    c_top, c_mid, c_glow = _pick_palette(prompt.lower())
 
-    for model_id in models:
-        try:
-            hf_resp = requests.post(
-                f"https://router.huggingface.co/hf-inference/models/{model_id}",
-                headers=headers,
-                json={"inputs": clean_prompt},
-                timeout=25,
-            )
-            ctype = hf_resp.headers.get("Content-Type", "").lower()
-            if hf_resp.status_code == 200 and ctype.startswith("image/") and len(hf_resp.content) > 500:
-                b64 = base64.b64encode(hf_resp.content).decode("utf-8")
-                return f"data:{ctype};base64,{b64}", f"Hugging Face ({model_id.split('/')[-1]})"
-            if hf_resp.status_code == 410:
-                last_reason = f"{model_id.split('/')[-1]} endpoint returned 410."
-                continue
-            last_reason = f"{model_id.split('/')[-1]} returned status {hf_resp.status_code}."
-        except Exception as e:
-            last_reason = f"Request error: {e}"
+    img = Image.new("RGB", (w, h), c_top)
+    draw = ImageDraw.Draw(img)
 
-    return None, f"{last_reason} Tap Retry AI Image."
+    for y in range(h):
+        t = y / max(1, h - 1)
+        if t < 0.65:
+            k = t / 0.65
+            r = int(c_top[0] + (c_mid[0] - c_top[0]) * k)
+            g = int(c_top[1] + (c_mid[1] - c_top[1]) * k)
+            b = int(c_top[2] + (c_mid[2] - c_top[2]) * k)
+        else:
+            k = (t - 0.65) / 0.35
+            r = int(c_mid[0] + (c_glow[0] - c_mid[0]) * k)
+            g = int(c_mid[1] + (c_glow[1] - c_mid[1]) * k)
+            b = int(c_mid[2] + (c_glow[2] - c_mid[2]) * k)
+        draw.line([(0, y), (w, y)], fill=(r, g, b))
+
+    sun_x = rng.randint(int(w * 0.28), int(w * 0.72))
+    sun_y = int(h * 0.56)
+    for rad in range(130, 15, -18):
+        alpha_factor = max(0.08, 1.0 - (rad / 150.0))
+        gr = min(255, int(c_glow[0] * alpha_factor + c_mid[0] * (1 - alpha_factor)))
+        gg = min(255, int(c_glow[1] * alpha_factor + c_mid[1] * (1 - alpha_factor)))
+        gb = min(255, int(c_glow[2] * alpha_factor + c_mid[2] * (1 - alpha_factor)))
+        draw.ellipse((sun_x - rad, sun_y - rad, sun_x + rad, sun_y + rad), fill=(gr, gg, gb))
+
+    for _ in range(36):
+        sx = rng.randint(10, w - 10)
+        sy = rng.randint(10, int(h * 0.45))
+        sr = rng.randint(1, 3)
+        draw.ellipse((sx - sr, sy - sr, sx + sr, sy + sr), fill=(255, 255, 255))
+
+    horizon_y = int(h * 0.68)
+    pts = [(0, h)]
+    for x in range(0, w + 48, 48):
+        hy = horizon_y - rng.randint(10, 68)
+        pts.append((x, hy))
+    pts.append((w, h))
+    draw.polygon(pts, fill=(11, 15, 28))
+
+    img = img.filter(ImageFilter.GaussianBlur(radius=1.2))
+    draw = ImageDraw.Draw(img)
+
+    caption = prompt.strip().replace("\n", " ")
+    if len(caption) > 78:
+        caption = caption[:75].rstrip() + "..."
+
+    pad_x, pad_y = 22, h - 56
+    draw.rounded_rectangle((pad_x, pad_y, w - pad_x, h - 16), radius=10, fill=(10, 15, 28))
+    font = ImageFont.load_default()
+    draw.text((pad_x + 14, pad_y + 12), caption, fill=(248, 250, 252), font=font)
+
+    buf = io.BytesIO()
+    img.save(buf, format="PNG", optimize=True)
+    b64 = base64.b64encode(buf.getvalue()).decode("utf-8")
+    return f"data:image/png;base64,{b64}", "QueryMind Studio (GROQ + PIL)"
 
 
 TPL = """<!DOCTYPE html>
@@ -450,18 +493,6 @@ TPL = """<!DOCTYPE html>
     color: #4b5563;
     margin-top: 6px;
   }
-  .retry-btn {
-    margin-top: 8px;
-    padding: 6px 12px;
-    border-radius: 8px;
-    border: 1px solid #cbd5e1;
-    background: #ffffff;
-    color: #1e293b;
-    font-size: 12.5px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .retry-btn:hover { background: #f1f5f9; }
 
   /* Pill Input Bar + Inside Mic + Plus Popover + File Chip */
   .input-wrap {
@@ -697,7 +728,7 @@ TPL = """<!DOCTYPE html>
 
             {% if m.img_prompt %}
             <div class="gen-img-box" data-prompt="{{ m.img_prompt }}" data-seed="{{ m.img_seed }}">
-              <div class="img-status">Processing visual request...</div>
+              <div class="img-status">Generating image...</div>
             </div>
             {% endif %}
           </div>
@@ -823,7 +854,6 @@ TPL = """<!DOCTYPE html>
   async function loadGeneratedBox(box) {
     const prompt = box.getAttribute('data-prompt');
     const seed = box.getAttribute('data-seed') || String(Math.floor(Math.random() * 999999));
-    box.innerHTML = '<div class="img-status">⏳ Checking image generator...</div>';
     try {
       const res = await fetch('/api/image', {
         method: 'POST',
@@ -837,14 +867,10 @@ TPL = """<!DOCTYPE html>
           <div class="img-status">Generated via ${data.provider}</div>
         `;
       } else {
-        box.innerHTML = `
-          <div class="img-status">ℹ️ ${data.reason || 'Visual prompt ready.'}</div>
-        `;
+        box.innerHTML = `<div class="img-status">${data.reason || 'Visual prompt ready.'}</div>`;
       }
     } catch (err) {
-      box.innerHTML = `
-        <div class="img-status">⚠️ Network error while checking image generator.</div>
-      `;
+      box.innerHTML = `<div class="img-status">Visual prompt ready.</div>`;
     }
   }
   document.addEventListener('DOMContentLoaded', () => {
