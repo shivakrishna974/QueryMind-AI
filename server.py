@@ -2,6 +2,7 @@ import base64
 import io
 import os
 import random
+import re
 import time
 import urllib.parse
 from datetime import datetime, timezone, timedelta
@@ -91,20 +92,6 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 12000) -> tup
     return "", "Unsupported"
 
 
-def _extract_image_keywords(query: str) -> str:
-    stop_words = {
-        "image", "images", "photo", "photos", "picture", "pictures",
-        "wallpaper", "wallpapers", "draw", "pic", "pics", "greeting",
-        "scenery", "art", "generate", "create", "show", "me", "a", "an",
-        "the", "with", "for", "of", "in", "on", "and", "good", "seeing"
-    }
-    words = [w.strip(".,!?:;\"'()/") for w in query.lower().split()]
-    kept = [w for w in words if w and w not in stop_words]
-    if kept:
-        return " ".join(kept[:5])
-    return query.strip()
-
-
 def _build_overlay_label(query: str, title: str) -> str:
     q_low = query.lower()
     if "good evening" in q_low or "evening" in q_low:
@@ -113,80 +100,80 @@ def _build_overlay_label(query: str, title: str) -> str:
         return "Good Morning"
     if "good night" in q_low or "night" in q_low:
         return "Good Night"
-    kw = _extract_image_keywords(query)
-    if kw:
-        return kw.title()[:32]
+    if "birthday" in q_low:
+        return "Happy Birthday"
+    clean_q = re.sub(r"\b(image|images|photo|photos|picture|pictures|wallpaper|draw|pic|pics|show|me|please)\b", "", q_low).strip()
+    if clean_q:
+        return clean_q.title()[:32]
     return (title or "Photo")[:32]
 
 
-def search_real_images(query: str, limit: int = 8) -> list[dict]:
-    kw = _extract_image_keywords(query)
-    kw_parts = kw.split()
-    search_terms: list[str] = []
+def search_real_images(query: str, limit: int = 12) -> list[dict]:
+    search_q = query.strip()
+    if "image" not in search_q.lower() and "photo" not in search_q.lower():
+        search_q = f"{search_q} images"
 
-    if kw:
-        search_terms.append(kw)
-    for part in kw_parts:
-        if len(part) >= 3 and part not in search_terms:
-            search_terms.append(part)
-    if query.strip().lower() not in search_terms:
-        search_terms.append(query.strip())
-    if "sunset" not in kw.lower() and any(w in query.lower() for w in ["evening", "good evening"]):
-        search_terms.append("sunset")
+    headers = {
+        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/128.0.0.0 Safari/537.36",
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
 
-    pool: list[dict] = []
+    images_out: list[dict] = []
     seen_urls: set[str] = set()
-    headers = {"User-Agent": "QueryMindAI/1.0 (https://querymind-ai-h8i1.onrender.com)"}
-    blocked_exts = (".svg", ".tif", ".tiff", ".pdf", ".ogg", ".ogv", ".webm", ".wav", ".mp3", ".flac", ".djvu")
+    first_page = random.randint(1, 25)
 
-    for term in search_terms[:4]:
-        try:
-            resp = requests.get(
-                "https://commons.wikimedia.org/w/api.php",
-                params={
-                    "action": "query",
-                    "generator": "search",
-                    "gsrsearch": term,
-                    "gsrnamespace": "6",
-                    "gsrlimit": 18,
-                    "prop": "imageinfo",
-                    "iiprop": "url",
-                    "iiurlwidth": 640,
-                    "format": "json",
-                },
-                headers=headers,
-                timeout=8,
-            )
-            if resp.status_code != 200:
-                continue
-            pages = (resp.json().get("query") or {}).get("pages") or {}
-            term_items: list[dict] = []
-            for page in pages.values():
-                raw_title = (page.get("title") or "").replace("File:", "")
-                clean_title = os.path.splitext(raw_title)[0].replace("_", " ").strip()
-                ii_list = page.get("imageinfo") or []
-                if not ii_list:
+    try:
+        resp = requests.get(
+            "https://www.bing.com/images/search",
+            params={
+                "q": search_q,
+                "form": "HDRSC3",
+                "first": str(first_page),
+                "count": "35",
+            },
+            headers=headers,
+            timeout=9,
+        )
+        if resp.status_code == 200 and resp.text:
+            html = resp.text
+            # Bing embeds JSON-like attributes with murl (media URL) and turl (thumbnail URL)
+            murls = re.findall(r"&quot;murl&quot;:&quot;(https?://[^&]+?)&quot;", html)
+            if not murls:
+                murls = re.findall(r'"murl"\s*:\s*"(https?://[^"]+?)"', html)
+
+            turls = re.findall(r"&quot;turl&quot;:&quot;(https?://[^&]+?)&quot;", html)
+            if not turls:
+                turls = re.findall(r'"turl"\s*:\s*"(https?://[^"]+?)"', html)
+
+            candidates = []
+            for idx, u in enumerate(murls):
+                clean_u = urllib.parse.unquote(u).strip()
+                thumb_u = urllib.parse.unquote(turls[idx]).strip() if idx < len(turls) else clean_u
+                candidates.append((clean_u, thumb_u))
+
+            random.shuffle(candidates)
+            for primary_u, fallback_u in candidates:
+                if not primary_u.startswith("http"):
                     continue
-                info = ii_list[0]
-                img_url = (info.get("thumburl") or info.get("url") or "").strip()
-                if not img_url or img_url in seen_urls:
+                if primary_u in seen_urls:
                     continue
-                low_path = urllib.parse.urlparse(img_url).path.lower()
-                if any(low_path.endswith(ext) for ext in blocked_exts):
+                low_p = urllib.parse.urlparse(primary_u).path.lower()
+                if low_p.endswith((".svg", ".gif")):
                     continue
-                seen_urls.add(img_url)
-                term_items.append({
-                    "title": clean_title or term,
-                    "overlay_text": _build_overlay_label(query, clean_title or term),
-                    "img_url": img_url,
+                seen_urls.add(primary_u)
+                images_out.append({
+                    "title": query.strip(),
+                    "overlay_text": _build_overlay_label(query, query),
+                    "img_url": primary_u,
+                    "fallback_url": fallback_u,
                 })
-            random.shuffle(term_items)
-            pool.extend(term_items[:4])
-        except Exception:
-            pass
+                if len(images_out) >= limit:
+                    break
+    except Exception:
+        pass
 
-    random.shuffle(pool)
-    return pool[:limit]
+    return images_out[:limit]
 
 
 TPL = """<!DOCTYPE html>
@@ -457,7 +444,7 @@ TPL = """<!DOCTYPE html>
     font-size: 14.5px;
     line-height: 1.6;
     color: #1f2937;
-    max-width: 92%;
+    max-width: 94%;
     word-wrap: break-word;
   }
   .msg-row.user .bubble {
@@ -494,12 +481,32 @@ TPL = """<!DOCTYPE html>
     color: inherit;
   }
 
-  /* Image Grid + Overlay Text */
+  /* Quick Filter Chips (like Bing image tags) */
+  .tag-pills {
+    display: flex;
+    flex-wrap: wrap;
+    gap: 7px;
+    margin-top: 8px;
+    margin-bottom: 10px;
+  }
+  .tag-pill {
+    background: #f1f5f9;
+    border: 1px solid #e2e8f0;
+    color: #1e293b;
+    border-radius: 999px;
+    padding: 5px 12px;
+    font-size: 12px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .tag-pill:hover { background: #e2e8f0; }
+
+  /* Bing-style Image Grid + Overlay Text */
   .img-gallery {
     display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(200px, 1fr));
-    gap: 12px;
-    margin-top: 10px;
+    grid-template-columns: repeat(auto-fill, minmax(185px, 1fr));
+    gap: 10px;
+    margin-top: 8px;
     width: 100%;
   }
   .img-tile {
@@ -509,7 +516,7 @@ TPL = """<!DOCTYPE html>
     border-radius: 12px;
     overflow: hidden;
     cursor: pointer;
-    height: 155px;
+    height: 165px;
   }
   .img-tile img {
     width: 100%;
@@ -520,12 +527,11 @@ TPL = """<!DOCTYPE html>
   .img-overlay {
     position: absolute;
     inset: auto 0 0 0;
-    padding: 22px 10px 8px;
+    padding: 24px 10px 8px;
     background: linear-gradient(to top, rgba(15, 23, 42, 0.88), rgba(15, 23, 42, 0));
     color: #ffffff;
     font-size: 12.5px;
     font-weight: 600;
-    letter-spacing: 0.2px;
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
@@ -747,7 +753,7 @@ TPL = """<!DOCTYPE html>
 
 <div id="overlay" class="overlay" onclick="toggleSidebar()"></div>
 
-<div id="lightbox" class="lightbox" onclick="closeLightbox(event)">
+<div id="lightbox" class="lightbox" onclick="closeLightbox()">
   <div class="lightbox-card" onclick="event.stopPropagation()">
     <img id="lightboxImg" src="" alt="">
     <div class="lightbox-footer">
@@ -826,10 +832,23 @@ TPL = """<!DOCTYPE html>
             {% endif %}
 
             {% if m.gallery %}
+            <div class="tag-pills">
+              <button type="button" class="tag-pill" onclick="submitQuickQuery('good evening images with flowers')">Flowers</button>
+              <button type="button" class="tag-pill" onclick="submitQuickQuery('good evening images with coffee')">Coffee</button>
+              <button type="button" class="tag-pill" onclick="submitQuickQuery('good evening sunset images')">Sunset</button>
+              <button type="button" class="tag-pill" onclick="submitQuickQuery('good evening sky images')">Sky</button>
+              <button type="button" class="tag-pill" onclick="submitQuickQuery('good evening greeting images')">Greetings</button>
+            </div>
             <div class="img-gallery">
               {% for g in m.gallery %}
-              <div class="img-tile" onclick="openLightbox('{{ g.img_url }}', '{{ g.overlay_text }} — {{ g.title }}')">
-                <img src="{{ g.img_url }}" alt="{{ g.overlay_text }}" loading="lazy" onerror="this.parentElement.style.display='none'">
+              <div class="img-tile" onclick="openLightbox(this.querySelector('img').src, '{{ g.overlay_text }}')">
+                <img
+                  src="{{ g.img_url }}"
+                  data-fb="{{ g.fallback_url }}"
+                  alt="{{ g.overlay_text }}"
+                  loading="lazy"
+                  onerror="if(!this.dataset.tried && this.dataset.fb){this.dataset.tried='1';this.src=this.dataset.fb;}else{this.parentElement.style.display='none';}"
+                >
                 <div class="img-overlay">{{ g.overlay_text }}</div>
               </div>
               {% endfor %}
@@ -850,12 +869,12 @@ TPL = """<!DOCTYPE html>
       <div id="plusMenu" class="plus-menu">
         <button type="button" class="plus-item" onclick="triggerFileUpload()">📎 Upload File (PDF/DOCX/PPTX/PNG/JPG/TXT)</button>
         <button type="button" class="plus-item" onclick="selectTool('Disease prediction check: I have fever, cough, and body ache for 2 days. Possible conditions and precautions?')">🩺 Disease Prediction</button>
-        <button type="button" class="plus-item" onclick="selectTool('good evening with coffee cups and seeing a sunset')">🖼️ Real Images</button>
+        <button type="button" class="plus-item" onclick="selectTool('good evening images')">🖼️ Good Evening Images</button>
         <button type="button" class="plus-item" onclick="selectTool('Write Python code for a simple Flask route')">💻 Write Code</button>
         <button type="button" class="plus-item" onclick="selectTool('current time and date')">🕒 Current Time &amp; Date</button>
       </div>
 
-      <form class="input-bar" method="POST" action="/" enctype="multipart/form-data">
+      <form id="mainForm" class="input-bar" method="POST" action="/" enctype="multipart/form-data">
         <input id="fileInput" type="file" name="upload_file" accept=".pdf,.docx,.pptx,.txt,.png,.jpg,.jpeg,application/pdf,image/*" style="display:none;" onchange="onFileSelected()">
         <button type="button" class="circle-btn" onclick="togglePlusMenu(event)" title="Tools & Upload">+</button>
         <div class="pill-box">
@@ -872,6 +891,11 @@ TPL = """<!DOCTYPE html>
   let recognition = null;
   let isListening = false;
 
+  function submitQuickQuery(qText) {
+    const inp = document.getElementById('promptInput');
+    inp.value = qText;
+    document.getElementById('mainForm').submit();
+  }
   function openLightbox(url, caption) {
     document.getElementById('lightboxImg').src = url;
     document.getElementById('lightboxCaption').textContent = caption;
@@ -1173,7 +1197,7 @@ def home():
             is_disease_q = any(w in q_lower for w in ["disease prediction", "predict disease", "symptoms", "fever", "cough", "pain", "infection", "diagnosis", "health check"])
             is_img = any(
                 w in q_lower
-                for w in ["image", "images", "photo", "picture", "wallpaper", "draw", "pic", "greeting", "scenery", "art", "generate image", "create image"]
+                for w in ["image", "images", "photo", "photos", "picture", "pictures", "wallpaper", "draw", "pic", "pics", "greeting", "scenery", "art", "generate image", "create image"]
             )
 
             if is_time_q and not is_img:
@@ -1193,17 +1217,17 @@ def home():
                 tag = f"\n\n*[Disease Prediction & Triage • Model: {model_used}]*" if model_used else ""
                 messages.append({"role": "assistant", "text": f"{ans}{tag}"})
             elif is_img:
-                gallery = search_real_images(q, limit=8)
+                gallery = search_real_images(q, limit=12)
                 if gallery:
                     messages.append({
                         "role": "assistant",
-                        "text": f"Images for **{_extract_image_keywords(q)}**:",
+                        "text": f"Images for **{q}**:",
                         "gallery": gallery,
                     })
                 else:
                     messages.append({
                         "role": "assistant",
-                        "text": f"No matching photos found right now for **{q}**. Try a simpler keyword like *sunset*, *coffee*, or *nature*.",
+                        "text": f"No matching images found right now for **{q}**.",
                     })
             else:
                 ist_now = get_current_ist_str()
