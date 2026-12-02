@@ -3,7 +3,6 @@ import io
 import os
 import random
 import time
-import urllib.parse
 from datetime import datetime, timezone, timedelta
 import requests
 from flask import Flask, request, render_template_string, session, redirect, url_for, Response, jsonify
@@ -28,15 +27,7 @@ app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-secret-key-2026")
 app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB upload limit
 
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
-POLLINATIONS_API_KEY = os.environ.get(
-    "POLLINATIONS_API_KEY", "sk_LtbEBcuxcVZZlQcQJgLRIcibEBatMbBJ"
-
-).strip()
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
-RANDOM_API_KEY = os.environ.get(
-    "RANDOM_API_KEY", "jan3DjW8QXkVoMY3wJ0Txmy24tzDEKN0"
-).strip()
-
 
 IST = timezone(timedelta(hours=5, minutes=30))
 ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
@@ -100,36 +91,8 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 12000) -> tup
     return "", "Unsupported"
 
 
-def _is_rate_limit_image(img_bytes: bytes) -> bool:
-    if not img_bytes or len(img_bytes) < 500:
-        return True
-    head = img_bytes[:400].lower()
-    if b"<svg" in head or b"free limit reached" in head or b"busy right now" in head or (b"pollinations" in head and b"limit" in head):
-        return True
-    return False
-
-
 def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
-    clean_prompt = f"{prompt}, centered subject, crisp focus"
-    enc = urllib.parse.quote(clean_prompt)
-    key_param = f"&key={urllib.parse.quote(POLLINATIONS_API_KEY)}" if POLLINATIONS_API_KEY else ""
-    pollinations_url = (
-        f"https://image.pollinations.ai/prompt/{enc}"
-        f"?width=768&height=512&seed={seed}&model=flux&nologo=true{key_param}"
-    )
-
-    for attempt in range(2):
-        try:
-            r = requests.get(pollinations_url, timeout=16)
-            ctype = r.headers.get("Content-Type", "").lower()
-            if r.status_code == 200 and ctype.startswith("image/") and not _is_rate_limit_image(r.content):
-                b64 = base64.b64encode(r.content).decode("utf-8")
-                return f"data:{ctype};base64,{b64}", "Pollinations Flux"
-        except Exception:
-            pass
-        if attempt == 0:
-            time.sleep(1.0)
-
+    clean_prompt = f"{prompt}, centered subject, crisp focus, seed {seed}"
     if HF_TOKEN:
         try:
             hf_resp = requests.post(
@@ -139,7 +102,7 @@ def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
                     "Content-Type": "application/json",
                 },
                 json={"inputs": clean_prompt},
-                timeout=20,
+                timeout=25,
             )
             ctype = hf_resp.headers.get("Content-Type", "").lower()
             if hf_resp.status_code == 200 and ctype.startswith("image/") and len(hf_resp.content) > 500:
@@ -148,7 +111,7 @@ def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
         except Exception:
             pass
 
-    return None, "Image service busy right now — tap Retry AI Image."
+    return None, "Add HF_TOKEN in Render Environment variables to enable direct AI image generation."
 
 
 TPL = """<!DOCTYPE html>
@@ -859,16 +822,18 @@ TPL = """<!DOCTYPE html>
           <img src="${data.image_data_url}" alt="Generated Visual">
           <div class="img-status">Generated via ${data.provider}</div>
         `;
-        return;
+      } else {
+        box.innerHTML = `
+          <div class="img-status">ℹ️ ${data.reason || 'AI image generation unavailable.'}</div>
+          <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
+        `;
       }
-    } catch (err) {}
-
-    const directUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=768&height=512&seed=${seed}&model=flux&nologo=true`;
-    box.innerHTML = `
-      <img src="${directUrl}" alt="Generated Visual" onload="this.nextElementSibling.textContent='Loaded via direct stream'" onerror="this.style.display='none'; this.nextElementSibling.textContent='⚠️ Image service busy right now — tap Retry AI Image.';">
-      <div class="img-status">⏳ Trying direct stream...</div>
-      <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
-    `;
+    } catch (err) {
+      box.innerHTML = `
+        <div class="img-status">⚠️ Network error while loading image.</div>
+        <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
+      `;
+    }
   }
   document.addEventListener('DOMContentLoaded', () => {
     if (window.marked) {
