@@ -1,356 +1,922 @@
+import base64
+import hashlib
 import io
 import os
+import random
 import re
-import csv
-import base64
-import tempfile
-import subprocess
-from fastapi import FastAPI, HTTPException, UploadFile, File, Form
-from pydantic import BaseModel
-from app.database import get_db_schema, execute_safe_query
-from app.llm_service import (
-    is_safe_select_sql,
-    analyze_question,
-    fix_sql_query,
-    generate_chat_answer,
-    generate_final_answer,
-    generate_web_answer,
-    predict_disease_from_symptoms,
-    search_internet,
-    regenerate_web_images,
-    transcribe_audio_file,
-    analyze_uploaded_image,
-    answer_from_document,
-    edit_image_background,
+import time
+import urllib.parse
+from datetime import datetime, timezone, timedelta
+from html.parser import HTMLParser
+from typing import Any
+import requests
+from pypdf import PdfReader
+from docx import Document as DocxDocument
+from pptx import Presentation
+from flask import Flask, request, render_template_string, session, redirect, url_for, Response
+
+app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-secret-key-2026")
+app.config["MAX_CONTENT_LENGTH"] = 15 * 1024 * 1024  # 15 MB upload limit
+
+GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
+
+IST = timezone(timedelta(hours=5, minutes=30))
+ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
+_MODEL_CACHE: list[str] = []
+_MODEL_CACHE_TS: float = 0.0
+
+_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
 )
 
-app = FastAPI(title="QueryMind AI - NL-to-SQL, Vision, Web, Voice & Health Assistant")
+
+def get_current_ist_str() -> str:
+    now_ist = datetime.now(IST)
+    return now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
 
 
-class ChatRequest(BaseModel):
-    question: str
-    history: list = []
+def extract_document_text(file_storage: Any, ext: str, max_chars: int = 18000) -> tuple[str, str]:
+    raw: bytes = file_storage.read()
+    if ext == ".txt":
+        txt = raw.decode("utf-8", errors="replace").strip()
+        return txt[:max_chars], "TXT File"
+
+    if ext == ".pdf":
+        reader = PdfReader(io.BytesIO(raw))
+        parts = []
+        for idx, page in enumerate(reader.pages):
+            t = (page.extract_text() or "").strip()
+            if t:
+                parts.append(f"[Page {idx + 1}]\n{t}")
+            if sum(len(p) for p in parts) >= max_chars:
+                break
+        return "\n\n".join(parts)[:max_chars], f"{len(reader.pages)} page(s)"
+
+    if ext == ".docx":
+        doc = DocxDocument(io.BytesIO(raw))
+        parts = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+        for tbl in doc.tables:
+            for row in tbl.rows:
+                cells = [c.text.strip() for c in row.cells if c.text.strip()]
+                if cells:
+                    parts.append(" | ".join(cells))
+        return "\n".join(parts)[:max_chars], "DOCX Document"
+
+    if ext == ".pptx":
+        prs = Presentation(io.BytesIO(raw))
+        parts = []
+        for s_idx, slide in enumerate(prs.slides, start=1):
+            s_lines = []
+            for shape in slide.shapes:
+                if shape.has_text_frame:
+                    t = shape.text_frame.text.strip()
+                    if t:
+                        s_lines.append(t)
+            if s_lines:
+                parts.append(f"[Slide {s_idx}]\n" + "\n".join(s_lines))
+            if sum(len(p) for p in parts) >= max_chars:
+                break
+        return "\n\n".join(parts)[:max_chars], f"{len(prs.slides)} slide(s)"
+
+    return "", "Unsupported"
 
 
-class RegenerateImagesRequest(BaseModel):
-    query: str
-    exclude_urls: list = []
+class _DDGParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.results: list[dict[str, str]] = []
+        self._in_title = False
+        self._in_snippet = False
+        self._cur_title: list[str] = []
+        self._cur_href = ""
+        self._cur_snippet: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        cls = str(attr_map.get("class") or "")
+        if tag == "a" and ("result__a" in cls or "result-link" in cls):
+            self._in_title = True
+            self._cur_title = []
+            self._cur_href = str(attr_map.get("href") or "")
+        elif tag in ("a", "div", "span") and ("result__snippet" in cls or "result-snippet" in cls):
+            self._in_snippet = True
+            self._cur_snippet = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._in_title and tag == "a":
+            self._in_title = False
+            title_txt = "".join(self._cur_title).strip()
+            href = self._cur_href.strip()
+            if "uddg=" in href:
+                q_part = href.split("uddg=", 1)[1].split("&", 1)[0]
+                href = urllib.parse.unquote(q_part)
+            if title_txt and href.startswith("http"):
+                self.results.append({"title": title_txt[:80], "url": href, "snippet": ""})
+        elif self._in_snippet and tag in ("a", "div", "span"):
+            self._in_snippet = False
+            snip_txt = " ".join("".join(self._cur_snippet).split()).strip()
+            if snip_txt and self.results and not self.results[-1]["snippet"]:
+                self.results[-1]["snippet"] = snip_txt[:220]
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self._cur_title.append(data)
+        elif self._in_snippet:
+            self._cur_snippet.append(data)
 
 
-def _should_edit_image(question: str) -> bool:
-    q = question.strip().lower()
-    if not q:
-        return False
-    bg_keywords = [
-        "background", "bg ", "bg?", "remove bg", "marchu", "marchandi",
-        "transparent", "birthday", "bday", "wish", "gradient", "studio", "change bg",
-        "regenerate", "colourful", "colorful", "edit", "new style", "inko",
-        "white", "black", "blue", "red", "green", "yellow", "pink",
-        "purple", "orange", "grey", "gray", "passport", "name", "peru"
+def search_web(query: str, max_results: int = 4) -> list[dict[str, str]]:
+    headers = {
+        "User-Agent": _UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    results: list[dict[str, str]] = []
+
+    try:
+        resp = requests.post(
+            "https://html.duckduckgo.com/html/",
+            data={"q": query, "kl": "in-en"},
+            headers=headers,
+            timeout=6,
+        )
+        if resp.status_code == 200 and "anomaly-modal" not in resp.text.lower():
+            parser = _DDGParser()
+            parser.feed(resp.text)
+            for item in parser.results:
+                if "duckduckgo.com" in item["url"]:
+                    continue
+                results.append(item)
+                if len(results) >= max_results:
+                    return results
+    except requests.RequestException:
+        pass
+
+    if not results:
+        try:
+            ddg_json = requests.get(
+                "https://api.duckduckgo.com/",
+                params={"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"},
+                headers={"User-Agent": _UA},
+                timeout=5,
+            )
+            if ddg_json.status_code == 200:
+                payload = ddg_json.json()
+                if payload.get("AbstractText"):
+                    results.append({
+                        "title": str(payload.get("Heading") or query)[:80],
+                        "url": str(payload.get("AbstractURL") or "https://duckduckgo.com"),
+                        "snippet": str(payload.get("AbstractText"))[:220],
+                    })
+                for topic in (payload.get("RelatedTopics") or [])[:max_results]:
+                    if isinstance(topic, dict) and topic.get("Text"):
+                        results.append({
+                            "title": str(topic.get("Text"))[:65],
+                            "url": str(topic.get("FirstURL") or "https://duckduckgo.com"),
+                            "snippet": str(topic.get("Text"))[:200],
+                        })
+        except requests.RequestException:
+            pass
+
+    return results[:max_results]
+
+
+def _normalize_image_query(raw_query: str) -> str:
+    stripped = re.sub(
+        r"\b(image|images|photo|photos|picture|pictures|wallpaper|wallpapers|pic|pics|show|me|please|find|search)\b",
+        " ",
+        raw_query.lower(),
+    )
+    compact = re.sub(r"\s+", " ", stripped).strip()
+    return compact or raw_query.strip()
+
+
+def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
+    cap = min(max(1, limit), 3)
+    term = _normalize_image_query(query)
+    base_hash = hashlib.sha256(f"{term}:{random.randint(1, 100000)}".encode("utf-8")).hexdigest()[:12]
+    items: list[dict[str, str]] = []
+
+    for idx in range(cap):
+        seed_str = urllib.parse.quote(f"{term}-{base_hash}-{idx + 1}")
+        img_url = f"https://picsum.photos/seed/{seed_str}/800/520"
+        items.append({
+            "source": "Direct URL",
+            "title": f"{term.title()} #{idx + 1}"[:70],
+            "img_url": img_url,
+            "page_url": img_url,
+        })
+
+    return items[:cap]
+
+
+def get_available_models(headers: dict[str, str]) -> list[str]:
+    global _MODEL_CACHE, _MODEL_CACHE_TS
+    now = time.time()
+    if _MODEL_CACHE and (now - _MODEL_CACHE_TS) < 3600:
+        return _MODEL_CACHE
+    try:
+        r = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=6)
+        if r.status_code == 200:
+            items = r.json().get("data") or []
+            ids = [str(m.get("id")) for m in items if isinstance(m, dict) and m.get("id")]
+            filtered = [
+                mid for mid in ids
+                if not any(skip in mid.lower() for skip in ["whisper", "guard", "tts", "playai", "embed", "allam"])
+            ]
+            if filtered:
+                _MODEL_CACHE = filtered
+                _MODEL_CACHE_TS = now
+                return filtered
+    except requests.RequestException:
+        pass
+    return []
+
+
+def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
+    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
+        return "GROQ_API_KEY set cheyyaledu.", ""
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    candidates = [
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
     ]
-    if any(k in q for k in bg_keywords):
-        return True
-    words = q.split()
-    if 1 <= len(words) <= 2 and "?" not in q:
-        return True
-    return False
+    for m in get_available_models(headers):
+        if m not in candidates:
+            candidates.append(m)
+
+    last_err = ""
+    for model_name in candidates[:4]:
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": model_name,
+                    "messages": [
+                        {"role": "system", "content": system_msg},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "temperature": 0.4,
+                },
+                timeout=15,
+            )
+            if r.status_code == 200:
+                data = r.json()
+                choices = data.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    msg = choices[0].get("message") or {}
+                    reply = str(msg.get("content") or "").strip()
+                    if reply:
+                        return reply, model_name
+            last_err = f"({model_name} -> {r.status_code}): {r.text[:160]}"
+            if r.status_code not in (400, 404):
+                return f"Groq API Error {last_err}", ""
+        except requests.RequestException as e:
+            last_err = f"({model_name}): {e}"
+
+    return f"Groq Request Failed {last_err}", ""
 
 
-def _get_ffmpeg_exe() -> str:
+def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: str) -> tuple[str, str]:
+    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
+        return "GROQ_API_KEY set cheyyaledu.", ""
+
+    mime = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
+    b64_img = base64.b64encode(img_bytes).decode("utf-8")
+    data_url = f"data:{mime};base64,{b64_img}"
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    vision_models = [
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "meta-llama/llama-4-maverick-17b-128e-instruct",
+    ]
+    for m in vision_models:
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": m,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "You are QueryMind AI. Analyze the uploaded image clearly and provide concise bullet points covering key details, text (if any), and insights.",
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": user_prompt},
+                                {"type": "image_url", "image_url": {"url": data_url}},
+                            ],
+                        },
+                    ],
+                    "temperature": 0.4,
+                },
+                timeout=18,
+            )
+            if r.status_code == 200:
+                choices = r.json().get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    msg = choices[0].get("message") or {}
+                    reply = str(msg.get("content") or "").strip()
+                    if reply:
+                        return reply, m
+        except requests.RequestException:
+            pass
+
+    return call_groq(
+        "You are QueryMind AI. The user uploaded an image file; respond helpfully in bullet points explaining what details they can share or ask about.",
+        f"Uploaded image ({ext}) with instruction: {user_prompt}",
+    )
+
+
+def _trim_session_messages(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    trimmed: list[dict[str, Any]] = []
+    for item in msgs[-6:]:
+        clean_item: dict[str, Any] = {
+            "role": str(item.get("role", "user")),
+            "text": str(item.get("text", ""))[:1800],
+        }
+        if item.get("web_images"):
+            clean_item["web_images"] = list(item["web_images"])[:3]
+        trimmed.append(clean_item)
+    return trimmed
+
+
+TPL = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>QueryMind AI</title>
+<script src="https://cdn.jsdelivr.net/npm/marked/marked.min.js"></script>
+<style>
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif;
+    background: #ffffff;
+    color: #1f2937;
+    display: flex;
+    min-height: 100vh;
+    overflow-x: hidden;
+  }
+  .sidebar {
+    width: 265px;
+    background: #f8fafc;
+    border-right: 1px solid #e5e7eb;
+    padding: 20px 16px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    flex-shrink: 0;
+    transition: transform 0.25s ease;
+    z-index: 100;
+  }
+  .brand-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+  .brand-title { font-size: 18px; font-weight: 700; color: #111827; display: flex; align-items: center; gap: 8px; }
+  .close-sidebar { display: none; background: none; border: none; font-size: 20px; cursor: pointer; color: #6b7280; }
+  .new-chat-btn {
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    width: 100%; padding: 10px 14px; background: #ffffff; border: 1px solid #e5e7eb;
+    border-radius: 10px; color: #374151; font-size: 14px; font-weight: 500;
+    text-decoration: none; margin-bottom: 22px;
+  }
+  .new-chat-btn:hover { background: #f1f5f9; }
+  .section-lbl { font-size: 12px; font-weight: 600; color: #6b7280; margin-bottom: 10px; padding-left: 4px; }
+  .recent-item {
+    display: block; padding: 9px 14px; border-radius: 999px; font-size: 13.5px;
+    color: #374151; text-decoration: none; margin-bottom: 6px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
+  }
+  .recent-item.active { background: #eef2ff; color: #1e293b; font-weight: 600; }
+  .recent-row {
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 7px 12px; border-radius: 999px; font-size: 13.5px; color: #374151; margin-bottom: 6px;
+  }
+  .recent-row:hover { background: #f1f5f9; }
+  .recent-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
+  .del-btn {
+    background: none; border: none; color: #9ca3af; font-size: 13px;
+    cursor: pointer; padding: 2px 6px; border-radius: 999px; line-height: 1;
+  }
+  .del-btn:hover { background: #fee2e2; color: #dc2626; }
+  .sidebar-bottom { border-top: 1px solid #e5e7eb; padding-top: 14px; display: flex; flex-direction: column; gap: 12px; }
+  .export-btn {
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    width: 100%; padding: 9px 12px; background: #ffffff; border: 1px solid #e5e7eb;
+    border-radius: 8px; color: #374151; font-size: 13px; font-weight: 500; text-decoration: none;
+  }
+  .profile-box {
+    display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+    background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px;
+  }
+  .avatar {
+    width: 34px; height: 34px; border-radius: 50%; background: #2563eb; color: #fff;
+    font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0;
+  }
+  .profile-info { overflow: hidden; }
+  .profile-name { font-size: 13px; font-weight: 700; color: #111827; }
+  .profile-email { font-size: 11px; color: #6b7280; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .main { flex: 1; display: flex; flex-direction: column; align-items: center; padding: 16px 20px 24px; width: 100%; }
+  .mobile-bar { display: none; width: 100%; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+  .menu-btn { background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 8px; padding: 7px 12px; font-size: 16px; cursor: pointer; color: #111827; }
+  .container { width: 100%; max-width: 780px; display: flex; flex-direction: column; flex: 1; }
+  .hero-banner {
+    background: linear-gradient(135deg, #0b132b 0%, #111d3a 100%);
+    border-radius: 18px; padding: 26px 28px; color: #ffffff;
+    box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14); margin-bottom: 22px;
+  }
+  .hero-title { font-size: 26px; font-weight: 700; color: #38bdf8; display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .hero-sub { font-size: 13.5px; color: #cbd5e1; line-height: 1.5; }
+  .divider { height: 1px; background: #f1f5f9; margin-bottom: 20px; }
+  .chat-feed { flex: 1; display: flex; flex-direction: column; gap: 16px; margin-bottom: 20px; overflow-y: auto; }
+  .msg-row { display: flex; align-items: flex-start; gap: 12px; }
+  .msg-row.user { justify-content: flex-end; }
+  .bot-icon {
+    width: 30px; height: 30px; border-radius: 8px; background: #fce7f3; color: #db2777;
+    display: flex; align-items: center; justify-content: center; font-size: 15px; flex-shrink: 0; margin-top: 2px;
+  }
+  .bubble { font-size: 14.5px; line-height: 1.6; color: #1f2937; max-width: 88%; word-wrap: break-word; }
+  .msg-row.user .bubble { background: #f1f5f9; padding: 10px 16px; border-radius: 16px; color: #111827; white-space: pre-wrap; }
+  .md-body p { margin-bottom: 8px; }
+  .md-body p:last-child { margin-bottom: 0; }
+  .md-body ul, .md-body ol { padding-left: 20px; margin-bottom: 8px; }
+  .md-body li { margin-bottom: 4px; }
+  .md-body pre { background: #0f172a; color: #e2e8f0; padding: 12px 14px; border-radius: 10px; overflow-x: auto; margin: 10px 0; font-size: 13px; line-height: 1.5; }
+  .md-body code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; background: #f1f5f9; padding: 2px 5px; border-radius: 5px; font-size: 13px; }
+  .md-body pre code { background: transparent; padding: 0; color: inherit; }
+  .ref-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; margin-top: 10px; margin-bottom: 10px; }
+  .ref-card { background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 12px; padding: 8px; font-size: 12.5px; }
+  .ref-card img { width: 100%; height: 130px; object-fit: cover; border-radius: 8px; margin-bottom: 6px; display: block; }
+  .ref-badge { display: inline-block; font-size: 11px; font-weight: 600; color: #1d4ed8; background: #eff6ff; padding: 2px 7px; border-radius: 999px; margin-bottom: 4px; }
+  .ref-title { color: #111827; font-weight: 600; display: block; text-decoration: none; margin-top: 2px; word-break: break-word; }
+  .ref-title:hover { text-decoration: underline; }
+  .input-wrap { position: relative; margin-top: auto; padding-top: 8px; }
+  .file-chip {
+    display: none; align-items: center; gap: 8px; background: #eff6ff; border: 1px solid #bfdbfe;
+    color: #1d4ed8; font-size: 12.5px; font-weight: 500; padding: 6px 12px; border-radius: 999px;
+    margin-bottom: 8px; width: fit-content;
+  }
+  .file-chip.show { display: inline-flex; }
+  .file-chip button { background: none; border: none; color: #1d4ed8; font-weight: 700; cursor: pointer; font-size: 13px; }
+  .plus-menu {
+    display: none; position: absolute; bottom: 54px; left: 0; background: #ffffff;
+    border: 1px solid #e5e7eb; border-radius: 14px; box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
+    padding: 6px; width: 265px; z-index: 80;
+  }
+  .plus-menu.open { display: flex; flex-direction: column; gap: 2px; }
+  .plus-item {
+    display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 12px;
+    border: none; background: transparent; border-radius: 10px; font-size: 13.5px; color: #1f2937;
+    text-align: left; cursor: pointer;
+  }
+  .plus-item:hover { background: #f1f5f9; }
+  .input-bar { display: flex; align-items: center; gap: 10px; }
+  .circle-btn {
+    width: 38px; height: 38px; border-radius: 50%; border: 1px solid #e5e7eb; background: #ffffff;
+    color: #4b5563; font-size: 20px; display: flex; align-items: center; justify-content: center;
+    cursor: pointer; flex-shrink: 0;
+  }
+  .circle-btn:hover { background: #f8fafc; }
+  .pill-box {
+    flex: 1; display: flex; align-items: center; border-radius: 999px;
+    border: 1px solid #e5e7eb; background: #f8fafc; padding: 2px 10px 2px 16px;
+  }
+  .pill-box:focus-within { background: #ffffff; border-color: #93c5fd; }
+  .pill-input {
+    flex: 1; padding: 9px 6px; border: none; background: transparent;
+    font-size: 14.5px; color: #111827; outline: none; min-width: 0;
+  }
+  .inside-mic-btn {
+    width: 32px; height: 32px; border-radius: 50%; border: none; background: transparent;
+    color: #4b5563; font-size: 16px; display: flex; align-items: center; justify-content: center;
+    cursor: pointer; flex-shrink: 0;
+  }
+  .inside-mic-btn:hover { background: #eef2ff; color: #1d4ed8; }
+  .inside-mic-btn.listening { background: #fee2e2; color: #dc2626; }
+  .send-circle {
+    width: 40px; height: 40px; border-radius: 50%; border: none; background: #2563eb;
+    color: #ffffff; font-size: 16px; display: flex; align-items: center; justify-content: center;
+    cursor: pointer; flex-shrink: 0; box-shadow: 0 4px 10px rgba(37, 99, 235, 0.25);
+  }
+  .overlay { display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.35); z-index: 90; }
+  @media (max-width: 768px) {
+    .sidebar { position: fixed; top: 0; left: 0; bottom: 0; transform: translateX(-100%); }
+    .sidebar.open { transform: translateX(0); }
+    .overlay.open { display: block; }
+    .close-sidebar { display: block; }
+    .mobile-bar { display: flex; }
+    .main { padding: 12px 14px 18px; }
+    .hero-banner { padding: 20px 18px; border-radius: 16px; }
+    .hero-title { font-size: 21px; }
+    .hero-sub { font-size: 12.5px; }
+  }
+</style>
+</head>
+<body>
+
+<div id="overlay" class="overlay" onclick="toggleSidebar()"></div>
+
+<aside id="sidebar" class="sidebar">
+  <div>
+    <div class="brand-row">
+      <div class="brand-title">✦ QueryMind AI</div>
+      <button type="button" class="close-sidebar" onclick="toggleSidebar()">✕</button>
+    </div>
+    <a href="/new" class="new-chat-btn">📝 New chat</a>
+
+    <div class="section-lbl">Recent</div>
+    <a href="/new" class="recent-item active">New Chat</a>
+    {% for item in recent_titles %}
+    <div class="recent-row">
+      <span class="recent-title">{{ item }}</span>
+      <form method="POST" action="/delete/{{ loop.index0 }}" style="display:inline;">
+        <button type="submit" class="del-btn" title="Delete chat">✕</button>
+      </form>
+    </div>
+    {% endfor %}
+  </div>
+
+  <div class="sidebar-bottom">
+    <a href="/export" class="export-btn">📥 Export Chat (.md)</a>
+    <div class="profile-box">
+      <div class="avatar">SK</div>
+      <div class="profile-info">
+        <div class="profile-name">siva krishna</div>
+        <div class="profile-email">sivakrishna1500@gmail.com</div>
+      </div>
+    </div>
+  </div>
+</aside>
+
+<main class="main">
+  <div class="mobile-bar">
+    <button type="button" class="menu-btn" onclick="toggleSidebar()">☰</button>
+    <span style="font-weight:700;font-size:15px;color:#111827;">✦ QueryMind AI</span>
+    <a href="/new" style="text-decoration:none;font-size:13px;color:#2563eb;font-weight:600;">+ New</a>
+  </div>
+
+  <div class="container">
+    <div class="hero-banner">
+      <div class="hero-title">🧠 QueryMind AI</div>
+      <div class="hero-sub">Groq LLM • Live Web Search • Docs (PDF/DOCX/PPTX/IMG/TXT) • Disease Check • Images</div>
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="chat-feed" id="chatFeed">
+      {% if not messages %}
+      <div class="msg-row">
+        <div class="bot-icon">🧠</div>
+        <div class="bubble md-body">Hi! This is <strong>QueryMind AI</strong>. Ask me anything.</div>
+      </div>
+      {% endif %}
+
+      {% for m in messages %}
+        {% if m.role == 'user' %}
+        <div class="msg-row user">
+          <div class="bubble">{{ m.text }}</div>
+        </div>
+        {% else %}
+        <div class="msg-row">
+          <div class="bot-icon">🧠</div>
+          <div class="bubble">
+            <div class="md-body raw-md">{{ m.text }}</div>
+
+            {% if m.web_images %}
+            <div class="ref-grid">
+              {% for item in m.web_images %}
+              <div class="ref-card">
+                <span class="ref-badge">{{ item.source }}</span>
+                {% if item.img_url %}
+                <img src="{{ item.img_url }}" alt="{{ item.title }}" loading="lazy" onerror="this.style.display='none'">
+                {% endif %}
+                <a class="ref-title" href="{{ item.page_url }}" target="_blank" rel="noopener noreferrer">{{ item.title }} ↗</a>
+              </div>
+              {% endfor %}
+            </div>
+            {% endif %}
+          </div>
+        </div>
+        {% endif %}
+      {% endfor %}
+    </div>
+
+    <div class="input-wrap">
+      <div id="fileChip" class="file-chip">
+        <span id="fileNameSpan">📄 file</span>
+        <button type="button" onclick="clearUploadFile()" title="Remove file">✕</button>
+      </div>
+
+      <div id="plusMenu" class="plus-menu">
+        <button type="button" class="plus-item" onclick="triggerFileUpload()">📎 Upload File (PDF/DOCX/PPTX/PNG/JPG/TXT)</button>
+        <button type="button" class="plus-item" onclick="selectTool('Disease prediction check: I have fever, cough, and body ache for 2 days. Possible conditions and precautions?')">🩺 Disease Prediction</button>
+        <button type="button" class="plus-item" onclick="selectTool('good morning images')">🖼️ Image Search</button>
+        <button type="button" class="plus-item" onclick="selectTool('Write Python code for a simple Flask route')">💻 Write Code</button>
+        <button type="button" class="plus-item" onclick="selectTool('current time and date')">🕒 Current Time &amp; Date</button>
+        <button type="button" class="plus-item" onclick="selectTool('Latest AI news today')">🌐 Web Search</button>
+      </div>
+
+      <form class="input-bar" method="POST" action="/" enctype="multipart/form-data">
+        <input id="fileInput" type="file" name="upload_file" accept=".pdf,.docx,.pptx,.txt,.png,.jpg,.jpeg,application/pdf,image/*" style="display:none;" onchange="onFileSelected()">
+        <button type="button" class="circle-btn" onclick="togglePlusMenu(event)" title="Tools & Upload">+</button>
+        <div class="pill-box">
+          <input id="promptInput" class="pill-input" type="text" name="prompt" placeholder="Ask QueryMind AI..." autofocus>
+          <button type="button" id="micBtn" class="inside-mic-btn" onclick="toggleVoiceInput()" title="Voice Input">🎙️</button>
+        </div>
+        <button type="submit" class="send-circle" title="Send">➤</button>
+      </form>
+    </div>
+  </div>
+</main>
+
+<script>
+  let recognition = null;
+  let isListening = false;
+
+  function toggleVoiceInput() {
+    const SpeechRec = window.SpeechRecognition || window.webkitSpeechRecognition;
+    const btn = document.getElementById('micBtn');
+    const inp = document.getElementById('promptInput');
+    if (!SpeechRec) {
+      alert('Voice recognition is not supported in this browser. Please use Chrome or Edge.');
+      return;
+    }
+    if (isListening && recognition) {
+      recognition.stop();
+      return;
+    }
+    recognition = new SpeechRec();
+    recognition.lang = 'en-IN';
+    recognition.interimResults = false;
+    recognition.maxAlternatives = 1;
+
+    recognition.onstart = () => {
+      isListening = true;
+      btn.classList.add('listening');
+      inp.placeholder = 'Listening... speak now';
+    };
+    recognition.onresult = (event) => {
+      const transcript = event.results[0][0].transcript || '';
+      inp.value = (inp.value ? inp.value + ' ' : '') + transcript;
+      inp.focus();
+    };
+    recognition.onerror = () => {
+      isListening = false;
+      btn.classList.remove('listening');
+      inp.placeholder = 'Ask QueryMind AI...';
+    };
+    recognition.onend = () => {
+      isListening = false;
+      btn.classList.remove('listening');
+      inp.placeholder = 'Ask QueryMind AI...';
+    };
+    recognition.start();
+  }
+
+  function toggleSidebar() {
+    document.getElementById('sidebar').classList.toggle('open');
+    document.getElementById('overlay').classList.toggle('open');
+  }
+  function togglePlusMenu(e) {
+    e.stopPropagation();
+    document.getElementById('plusMenu').classList.toggle('open');
+  }
+  function selectTool(text) {
+    const inp = document.getElementById('promptInput');
+    inp.value = text;
+    document.getElementById('plusMenu').classList.remove('open');
+    inp.focus();
+  }
+  function triggerFileUpload() {
+    document.getElementById('plusMenu').classList.remove('open');
+    document.getElementById('fileInput').click();
+  }
+  function onFileSelected() {
+    const fileInp = document.getElementById('fileInput');
+    const chip = document.getElementById('fileChip');
+    const nameSpan = document.getElementById('fileNameSpan');
+    const promptInp = document.getElementById('promptInput');
+    if (fileInp.files && fileInp.files[0]) {
+      nameSpan.textContent = '📎 ' + fileInp.files[0].name;
+      chip.classList.add('show');
+      if (!promptInp.value.trim()) {
+        promptInp.value = 'Summarize this file in clear bullet points';
+      }
+      promptInp.focus();
+    }
+  }
+  function clearUploadFile() {
+    const fileInp = document.getElementById('fileInput');
+    fileInp.value = '';
+    document.getElementById('fileChip').classList.remove('show');
+  }
+  document.addEventListener('click', (e) => {
+    const menu = document.getElementById('plusMenu');
+    if (menu && !menu.contains(e.target)) {
+      menu.classList.remove('open');
+    }
+  });
+  document.addEventListener('DOMContentLoaded', () => {
+    if (window.marked) {
+      document.querySelectorAll('.raw-md').forEach(el => {
+        el.innerHTML = marked.parse(el.textContent);
+      });
+    }
+    const feed = document.getElementById('chatFeed');
+    if (feed) feed.scrollTop = feed.scrollHeight;
+  });
+</script>
+</body>
+</html>"""
+
+
+@app.route("/", methods=["GET", "POST"])
+def home():
     try:
-        import imageio_ffmpeg
-        return imageio_ffmpeg.get_ffmpeg_exe()
+        raw_messages = session.get("messages", [])
+        messages: list[dict[str, Any]] = raw_messages if isinstance(raw_messages, list) else []
+        raw_titles = session.get("recent_titles", [])
+        recent_titles: list[str] = [str(t) for t in raw_titles] if isinstance(raw_titles, list) else []
     except Exception:
-        return "ffmpeg"
+        session.clear()
+        messages = []
+        recent_titles = []
+
+    if request.method == "POST":
+        try:
+            q = (request.form.get("prompt") or "").strip()
+            up_file = request.files.get("upload_file")
+            fname = (up_file.filename or "").strip() if up_file is not None else ""
+            ext = os.path.splitext(fname.lower())[1] if fname else ""
+            has_file = bool(up_file is not None and fname and ext in ALLOWED_EXTS)
+
+            if has_file and up_file is not None:
+                user_prompt = q or "Summarize this file in clear bullet points"
+                messages.append({"role": "user", "text": f"📎 **{fname}**\n{user_prompt}"})
+                if len(messages) == 1:
+                    recent_titles = ([f"File: {fname[:22]}"] + recent_titles)[:5]
+
+                if ext in (".png", ".jpg", ".jpeg"):
+                    img_bytes = up_file.read()
+                    ans, model_used = analyze_uploaded_image_with_groq(img_bytes, ext, user_prompt)
+                    tag = f"\n\n*[Image Analysis • Model: {model_used}]*" if model_used else ""
+                    messages.append({"role": "assistant", "text": f"{ans}{tag}"})
+                else:
+                    doc_text, meta_info = extract_document_text(up_file, ext)
+                    if not doc_text.strip():
+                        messages.append({
+                            "role": "assistant",
+                            "text": f"Could not extract text from **{fname}**.",
+                        })
+                    else:
+                        sys_prompt = (
+                            "You are QueryMind AI, an expert document analyst. "
+                            "Provide a clear, well-structured bullet-point summary of the uploaded file content. "
+                            "Use concise bold lead-ins for each bullet point and highlight key takeaways."
+                        )
+                        combined = (
+                            f"File Name: {fname} ({meta_info})\n"
+                            f"User Instruction: {user_prompt}\n\n"
+                            f"Extracted Content:\n{doc_text}"
+                        )
+                        ans, model_used = call_groq(sys_prompt, combined)
+                        tag = f"\n\n*[Bullet Summary • {meta_info} • Model: {model_used}]*" if model_used else ""
+                        messages.append({"role": "assistant", "text": f"{ans}{tag}"})
+
+                session["messages"] = _trim_session_messages(messages)
+                session["recent_titles"] = recent_titles
+
+            elif q:
+                messages.append({"role": "user", "text": q})
+                if len(messages) == 1:
+                    recent_titles = ([q[:28]] + recent_titles)[:5]
+
+                q_lower = q.lower()
+                is_time_q = any(w in q_lower for w in ["current time", "current date", "what time", "what date", "today's date", "time now", "date now"])
+                is_disease_q = any(w in q_lower for w in ["disease prediction", "predict disease", "symptoms", "fever", "cough", "pain", "infection", "diagnosis", "health check"])
+                is_img = any(
+                    w in q_lower
+                    for w in ["image", "images", "photo", "photos", "picture", "pictures", "wallpaper", "wallpapers", "draw", "pic", "greeting", "scenery", "art"]
+                )
+
+                if is_time_q and not is_img:
+                    ist_now = get_current_ist_str()
+                    messages.append({
+                        "role": "assistant",
+                        "text": f"Current Date & Time (IST): **{ist_now}**",
+                    })
+                elif is_disease_q and not is_img:
+                    sys_prompt = (
+                        "You are QueryMind AI Health Assistant. Based on the user's symptoms or health query, "
+                        "list possible conditions/causes in clear bullet points, suggested self-care/precautions, "
+                        "and red-flag symptoms requiring urgent medical care. Always include a brief note that this "
+                        "is informational and not a medical diagnosis—consult a qualified doctor."
+                    )
+                    ans, model_used = call_groq(sys_prompt, q)
+                    tag = f"\n\n*[Disease Prediction & Triage • Model: {model_used}]*" if model_used else ""
+                    messages.append({"role": "assistant", "text": f"{ans}{tag}"})
+                elif is_img:
+                    ref_items = search_sources_images(q, limit=3)
+                    messages.append({
+                        "role": "assistant",
+                        "text": f"**Image Results for:** *{q}*",
+                        "web_images": ref_items,
+                    })
+                else:
+                    ist_now = get_current_ist_str()
+                    web_hits = search_web(q, max_results=3)
+                    if web_hits:
+                        context_lines = []
+                        source_links = []
+                        for i, h in enumerate(web_hits, start=1):
+                            context_lines.append(
+                                f"[{i}] {h['title']}\nURL: {h['url']}\nSnippet: {h['snippet']}"
+                            )
+                            source_links.append(f"[{h['title']}]({h['url']})")
+                        web_context = "\n\n".join(context_lines)
+                        sources_md = "\n\n**Sources:** " + " • ".join(source_links[:3])
+                    else:
+                        web_context = "No live web snippets returned."
+                        sources_md = ""
+
+                    sys_prompt = (
+                        f"You are QueryMind AI, a helpful assistant grounded in web search results. "
+                        f"Current date and time in India (IST) is {ist_now}. "
+                        "Use the provided Web Search Results as your primary factual source so answers reflect up-to-date information from the web. "
+                        "If web results don't cover part of the question, state clearly what is not in the results rather than guessing. "
+                        "Respond in English unless the user explicitly asks in another language. "
+                        "Use clean Markdown formatting and fenced code blocks (```language) whenever providing code.\n\n"
+                        f"Web Search Results:\n{web_context}"
+                    )
+                    ans, model_used = call_groq(sys_prompt, q)
+                    tag = f"\n\n*[Model: {model_used} • Web Search]*" if model_used else ""
+                    messages.append({
+                        "role": "assistant",
+                        "text": f"{ans}{sources_md}{tag}",
+                    })
+
+                session["messages"] = _trim_session_messages(messages)
+                session["recent_titles"] = recent_titles
+        except Exception as e:
+            messages.append({"role": "assistant", "text": f"Handled error safely: {e}"})
+            session["messages"] = _trim_session_messages(messages)
+
+    return render_template_string(TPL, messages=messages, recent_titles=recent_titles)
 
 
-def process_basic_video_edit(video_bytes: bytes, filename: str, question: str) -> dict:
-    """Fast lightweight video editor using FFmpeg: Trim, Mute Audio, and Extract Audio"""
-    q_low = (question or "").lower()
-    ext = os.path.splitext(filename)[1].lower() or ".mp4"
-    ffmpeg_cmd = _get_ffmpeg_exe()
-
-    in_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=ext)
-    in_tmp.write(video_bytes)
-    in_tmp.close()
-
-    out_tmp_path = None
-
-    try:
-        # 1. Extract Audio (MP3)
-        if any(k in q_low for k in ["extract audio", "only audio", "mp3", "audio extract", "sound track"]):
-            out_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp3")
-            out_tmp_path = out_tmp.name
-            out_tmp.close()
-
-            cmd = [
-                ffmpeg_cmd, "-y",
-                "-i", in_tmp.name,
-                "-vn",
-                "-acodec", "libmp3lame",
-                "-q:a", "4",
-                out_tmp_path,
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-            if proc.returncode != 0 or not os.path.exists(out_tmp_path) or os.path.getsize(out_tmp_path) == 0:
-                return {"answer": "ఈ వీడియో నుండి ఆడియోను వేరు చేయలేకపోయాను (వీడియోలో ఆడియో ట్రాక్ లేకపోవచ్చు)."}
-
-            with open(out_tmp_path, "rb") as f:
-                audio_b64 = base64.b64encode(f.read()).decode("utf-8")
-            return {
-                "answer": "🎵 వీడియో నుండి ఆడియోను వేరు చేశాను! కింద ప్లే చేసి MP3 డౌన్‌లోడ్ చేసుకోవచ్చు.",
-                "edited_audio_b64": audio_b64,
-            }
-
-        # 2. Mute Audio
-        if any(k in q_low for k in ["mute", "remove audio", "remove sound", "no sound", "silent", "sound remove"]):
-            out_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
-            out_tmp_path = out_tmp.name
-            out_tmp.close()
-
-            cmd = [
-                ffmpeg_cmd, "-y",
-                "-i", in_tmp.name,
-                "-an",
-                "-c:v", "copy",
-                out_tmp_path,
-            ]
-            proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-            if proc.returncode != 0 or not os.path.exists(out_tmp_path) or os.path.getsize(out_tmp_path) == 0:
-                cmd_reencode = [
-                    ffmpeg_cmd, "-y",
-                    "-i", in_tmp.name,
-                    "-an",
-                    "-c:v", "libx264",
-                    "-preset", "fast",
-                    "-crf", "23",
-                    out_tmp_path,
-                ]
-                proc = subprocess.run(cmd_reencode, capture_output=True, text=True, timeout=120)
-                if proc.returncode != 0:
-                    raise RuntimeError(f"FFmpeg mute failed: {proc.stderr[-300:]}")
-
-            with open(out_tmp_path, "rb") as f:
-                vid_b64 = base64.b64encode(f.read()).decode("utf-8")
-            return {
-                "answer": "🔇 వీడియోలోని సౌండ్ మ్యూట్ చేశాను! కింద ప్రివ్యూ చూసి డౌన్‌లోడ్ చేసుకోవచ్చు.",
-                "edited_video_b64": vid_b64,
-            }
-
-        # 3. Trim / Cut Video (e.g., "trim 0 to 10" or default first 10s)
-        nums = [float(n) for n in re.findall(r"\d+(?:\.\d+)?", q_low)]
-        if len(nums) >= 2:
-            start_t = max(0.0, nums[0])
-            end_t = max(start_t + 0.5, nums[1])
-            duration_arg = ["-to", str(end_t)]
-            label = f"**{start_t:.1f}s నుండి {end_t:.1f}s**"
-        elif len(nums) == 1:
-            start_t = 0.0
-            end_t = max(0.5, nums[0])
-            duration_arg = ["-t", str(end_t)]
-            label = f"**0.0s నుండి {end_t:.1f}s**"
-        else:
-            start_t = 0.0
-            end_t = 10.0
-            duration_arg = ["-t", "10.0"]
-            label = "**0.0s నుండి 10.0s**"
-
-        out_tmp = tempfile.NamedTemporaryFile(delete=False, suffix=".mp4")
-        out_tmp_path = out_tmp.name
-        out_tmp.close()
-
-        cmd = [
-            ffmpeg_cmd, "-y",
-            "-ss", str(start_t),
-            "-i", in_tmp.name,
-            *duration_arg,
-            "-c:v", "libx264",
-            "-preset", "fast",
-            "-crf", "23",
-            "-c:a", "aac",
-            out_tmp_path,
-        ]
-        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=120)
-        if proc.returncode != 0 or not os.path.exists(out_tmp_path) or os.path.getsize(out_tmp_path) == 0:
-            raise RuntimeError(f"FFmpeg trim failed: {proc.stderr[-300:]}")
-
-        with open(out_tmp_path, "rb") as f:
-            vid_b64 = base64.b64encode(f.read()).decode("utf-8")
-
-        return {
-            "answer": f"✂️ వీడియోను {label} వరకు ట్రిమ్ చేశాను! కింద ప్రివ్యూ చూసి డౌన్‌లోడ్ చేసుకోవచ్చు.",
-            "edited_video_b64": vid_b64,
-        }
-    finally:
-        for p in (in_tmp.name, out_tmp_path):
-            if p and os.path.exists(p):
-                try:
-                    os.remove(p)
-                except Exception:
-                    pass
+@app.route("/new")
+def new_chat():
+    session["messages"] = []
+    return redirect(url_for("home"))
 
 
-@app.get("/")
-def health_check():
-    return {"status": "running", "app": "QueryMind AI"}
+@app.route("/delete/<int:idx>", methods=["POST"])
+def delete_chat(idx: int):
+    raw_titles = session.get("recent_titles", [])
+    recent_titles = list(raw_titles) if isinstance(raw_titles, list) else []
+    if 0 <= idx < len(recent_titles):
+        recent_titles.pop(idx)
+        session["recent_titles"] = recent_titles
+        if not recent_titles:
+            session["messages"] = []
+    return redirect(url_for("home"))
 
 
-@app.post("/transcribe")
-async def transcribe_endpoint(file: UploadFile = File(...)):
-    try:
-        audio_bytes = await file.read()
-        text = transcribe_audio_file(audio_bytes, file.filename or "voice.wav")
-        return {"text": text}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Transcription failed: {str(e)}")
+@app.route("/export")
+def export_chat():
+    raw_messages = session.get("messages", [])
+    messages = raw_messages if isinstance(raw_messages, list) else []
+    lines = ["# QueryMind AI Chat Export\n"]
+    for m in messages:
+        who = "You" if m.get("role") == "user" else "QueryMind AI"
+        lines.append(f"**{who}:** {m.get('text', '')}\n")
+    return Response(
+        "\n".join(lines),
+        mimetype="text/markdown",
+        headers={"Content-Disposition": "attachment;filename=querymind_chat.md"},
+    )
 
 
-@app.post("/regenerate-images")
-def regenerate_images_endpoint(req: RegenerateImagesRequest):
-    try:
-        images = regenerate_web_images(req.query, req.exclude_urls)
-        return {"images": images}
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"Image regeneration failed: {str(e)}")
+@app.errorhandler(500)
+def handle_500(err: Any):
+    session.clear()
+    return redirect(url_for("home"))
 
 
-@app.post("/analyze-file")
-async def analyze_file_endpoint(
-    file: UploadFile = File(...),
-    question: str = Form("Analyze this file in detail."),
-):
-    try:
-        file_bytes = await file.read()
-        filename = (file.filename or "upload").lower()
-        content_type = (file.content_type or "").lower()
-
-        if content_type.startswith("image/") or filename.endswith((".png", ".jpg", ".jpeg", ".webp")):
-            if _should_edit_image(question):
-                edited_b64 = edit_image_background(file_bytes, question)
-                return {
-                    "answer": "✨ QueryMind AI కొత్త బ్యాక్‌గ్రౌండ్ డిజైన్ చేసి మీ ఫోటోను సిద్ధం చేసింది! కింద ప్రివ్యూ చూసి డౌన్‌లోడ్ చేసుకోవచ్చు.",
-                    "edited_image_b64": edited_b64,
-                }
-            answer = analyze_uploaded_image(file_bytes, content_type or "image/jpeg", question)
-            return {"answer": answer}
-
-        if content_type.startswith("video/") or filename.endswith((".mp4", ".mov", ".avi", ".mkv", ".webm")):
-            return process_basic_video_edit(file_bytes, file.filename or "video.mp4", question)
-
-        if filename.endswith(".pdf") or content_type == "application/pdf":
-            try:
-                from pypdf import PdfReader
-            except ImportError:
-                raise HTTPException(status_code=500, detail="Run `pip install pypdf` in terminal to enable PDF reading.")
-            reader = PdfReader(io.BytesIO(file_bytes))
-            pages_text = [page.extract_text() or "" for page in reader.pages]
-            doc_text = "\n".join(pages_text).strip()
-            if not doc_text:
-                return {"answer": "No readable text found inside this PDF (it might be a scanned image PDF)."}
-            answer = answer_from_document(doc_text, file.filename or "document.pdf", question)
-            return {"answer": answer}
-
-        if filename.endswith(".csv") or content_type == "text/csv":
-            decoded = file_bytes.decode("utf-8", errors="ignore")
-            reader = csv.reader(io.StringIO(decoded))
-            rows = list(reader)
-            preview = "\n".join([", ".join(r) for r in rows[:100]])
-            answer = answer_from_document(preview, file.filename or "data.csv", question)
-            return {"answer": answer}
-
-        decoded_text = file_bytes.decode("utf-8", errors="ignore")
-        answer = answer_from_document(decoded_text, file.filename or "file.txt", question)
-        return {"answer": answer}
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=f"File analysis failed: {str(e)}")
-
-
-@app.post("/chat")
-def chat_endpoint(req: ChatRequest):
-    try:
-        raw_q = req.question.strip()
-        forced_disease = raw_q.startswith("[Disease Prediction]")
-        clean_q = raw_q.replace("[Disease Prediction]", "", 1).strip() if forced_disease else raw_q
-
-        if forced_disease:
-            answer = predict_disease_from_symptoms(clean_q, req.history)
-            return {
-                "answer": answer,
-                "sql_used": None,
-                "raw_data": None,
-                "web_images": [],
-            }
-
-        schema = get_db_schema()
-        decision = analyze_question(clean_q, schema, req.history)
-        mode = decision.get("mode", "chat")
-
-        if mode == "disease":
-            answer = predict_disease_from_symptoms(clean_q, req.history)
-            return {
-                "answer": answer,
-                "sql_used": None,
-                "raw_data": None,
-                "web_images": [],
-            }
-
-        if mode == "db":
-            sql_query = decision.get("sql_query", "")
-            is_ok, safe_sql_or_reason = is_safe_select_sql(sql_query)
-            if not is_ok:
-                return {
-                    "answer": f"Blocked unsafe SQL query: {safe_sql_or_reason}",
-                    "sql_used": sql_query,
-                    "raw_data": [],
-                    "web_images": [],
-                }
-            sql_query = safe_sql_or_reason
-
-            try:
-                rows = execute_safe_query(sql_query)
-            except Exception as first_err:
-                fixed_sql = fix_sql_query(clean_q, schema, sql_query, str(first_err))
-                is_fixed_ok, safe_fixed_or_reason = is_safe_select_sql(fixed_sql)
-                if not is_fixed_ok:
-                    return {
-                        "answer": f"Blocked unsafe SQL query after retry: {safe_fixed_or_reason}",
-                        "sql_used": fixed_sql,
-                        "raw_data": [],
-                        "web_images": [],
-                    }
-                sql_query = safe_fixed_or_reason
-                rows = execute_safe_query(sql_query)
-
-            answer = generate_final_answer(clean_q, sql_query, rows)
-            return {
-                "answer": answer,
-                "sql_used": sql_query,
-                "raw_data": rows,
-                "web_images": [],
-            }
-
-        if mode == "web":
-            search_q = decision.get("search_query", clean_q)
-            wiki_topic = decision.get("wiki_topic", "")
-            web_data = search_internet(search_q, wiki_topic)
-            answer = generate_web_answer(clean_q, web_data["snippets"])
-            return {
-                "answer": answer,
-                "sql_used": None,
-                "raw_data": None,
-                "web_images": web_data["images"],
-            }
-
-        answer = generate_chat_answer(clean_q, req.history)
-        return {
-            "answer": answer,
-            "sql_used": None,
-            "raw_data": None,
-            "web_images": [],
-        }
-
-    except Exception as e:
-        raise HTTPException(status_code=500, detail=str(e))
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5050))
+    app.run(host="0.0.0.0", port=port)
