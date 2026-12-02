@@ -1,9 +1,10 @@
-import base64
 import io
 import os
+import time
 import urllib.parse
 from datetime import datetime, timezone, timedelta
 from html.parser import HTMLParser
+from typing import Any
 import requests
 from pypdf import PdfReader
 from docx import Document as DocxDocument
@@ -18,7 +19,8 @@ GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 
 IST = timezone(timedelta(hours=5, minutes=30))
 ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
-_MODEL_CACHE = {"models": [], "ts": 0.0}
+_MODELS_CACHE: list[str] = []
+_MODELS_CACHE_TS: float = 0.0
 
 
 def get_current_ist_str() -> str:
@@ -26,8 +28,8 @@ def get_current_ist_str() -> str:
     return now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
 
 
-def extract_document_text(file_storage, ext: str, max_chars: int = 18000) -> tuple[str, str]:
-    raw = file_storage.read()
+def extract_document_text(file_storage: Any, ext: str, max_chars: int = 18000) -> tuple[str, str]:
+    raw: bytes = file_storage.read()
     if ext == ".txt":
         txt = raw.decode("utf-8", errors="replace").strip()
         return txt[:max_chars], "TXT File"
@@ -73,27 +75,27 @@ def extract_document_text(file_storage, ext: str, max_chars: int = 18000) -> tup
 
 
 class _DDGParser(HTMLParser):
-    def __init__(self):
+    def __init__(self) -> None:
         super().__init__()
-        self.results = []
+        self.results: list[dict[str, str]] = []
         self._in_title = False
         self._in_snippet = False
-        self._cur_title = []
+        self._cur_title: list[str] = []
         self._cur_href = ""
-        self._cur_snippet = []
+        self._cur_snippet: list[str] = []
 
-    def handle_starttag(self, tag, attrs):
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
         attr_map = dict(attrs)
-        cls = attr_map.get("class", "")
+        cls = str(attr_map.get("class") or "")
         if tag == "a" and ("result__a" in cls or "result-link" in cls):
             self._in_title = True
             self._cur_title = []
-            self._cur_href = attr_map.get("href", "")
+            self._cur_href = str(attr_map.get("href") or "")
         elif tag in ("a", "div", "span") and ("result__snippet" in cls or "result-snippet" in cls):
             self._in_snippet = True
             self._cur_snippet = []
 
-    def handle_endtag(self, tag):
+    def handle_endtag(self, tag: str) -> None:
         if self._in_title and tag == "a":
             self._in_title = False
             title_txt = "".join(self._cur_title).strip()
@@ -109,20 +111,20 @@ class _DDGParser(HTMLParser):
             if snip_txt and self.results and not self.results[-1]["snippet"]:
                 self.results[-1]["snippet"] = snip_txt[:220]
 
-    def handle_data(self, data):
+    def handle_data(self, data: str) -> None:
         if self._in_title:
             self._cur_title.append(data)
         elif self._in_snippet:
             self._cur_snippet.append(data)
 
 
-def search_web(query: str, max_results: int = 4) -> list[dict]:
+def search_web(query: str, max_results: int = 4) -> list[dict[str, str]]:
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36",
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
-    results: list[dict] = []
+    results: list[dict[str, str]] = []
 
     try:
         resp = requests.post(
@@ -140,7 +142,7 @@ def search_web(query: str, max_results: int = 4) -> list[dict]:
                 results.append(item)
                 if len(results) >= max_results:
                     return results
-    except Exception:
+    except requests.RequestException:
         pass
 
     if not results:
@@ -155,25 +157,25 @@ def search_web(query: str, max_results: int = 4) -> list[dict]:
                 payload = ddg_json.json()
                 if payload.get("AbstractText"):
                     results.append({
-                        "title": (payload.get("Heading") or query)[:80],
-                        "url": payload.get("AbstractURL") or "https://duckduckgo.com",
-                        "snippet": payload.get("AbstractText")[:220],
+                        "title": str(payload.get("Heading") or query)[:80],
+                        "url": str(payload.get("AbstractURL") or "https://duckduckgo.com"),
+                        "snippet": str(payload.get("AbstractText"))[:220],
                     })
-                for topic in payload.get("RelatedTopics", [])[:max_results]:
+                for topic in (payload.get("RelatedTopics") or [])[:max_results]:
                     if isinstance(topic, dict) and topic.get("Text"):
                         results.append({
-                            "title": topic.get("Text")[:65],
-                            "url": topic.get("FirstURL") or "https://duckduckgo.com",
-                            "snippet": topic.get("Text")[:200],
+                            "title": str(topic.get("Text"))[:65],
+                            "url": str(topic.get("FirstURL") or "https://duckduckgo.com"),
+                            "snippet": str(topic.get("Text"))[:200],
                         })
-        except Exception:
+        except requests.RequestException:
             pass
 
     return results[:max_results]
 
 
-def search_sources_images(query: str, limit: int = 3) -> list[dict]:
-    found: list[dict] = []
+def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
+    found: list[dict[str, str]] = []
 
     try:
         wm = requests.get(
@@ -193,14 +195,18 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict]:
             timeout=6,
         )
         if wm.status_code == 200:
-            pages = wm.json().get("query", {}).get("pages", {})
+            pages = (wm.json().get("query") or {}).get("pages") or {}
             for p in pages.values():
-                title = ((p.get("title") or "").replace("File:", ""))[:70]
+                raw_title = str(p.get("title") or "")
+                title = raw_title.replace("File:", "")[:70]
                 ii_list = p.get("imageinfo") or []
                 if ii_list:
                     info = ii_list[0]
-                    img_u = info.get("thumburl") or info.get("url")
-                    page_u = info.get("descriptionurl") or f"https://commons.wikimedia.org/wiki/{urllib.parse.quote(p.get('title', ''))}"
+                    img_u = str(info.get("thumburl") or info.get("url") or "")
+                    page_u = str(
+                        info.get("descriptionurl")
+                        or f"https://commons.wikimedia.org/wiki/{urllib.parse.quote(raw_title)}"
+                    )
                     if img_u and img_u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
                         found.append({
                             "source": "Wikimedia",
@@ -210,7 +216,7 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict]:
                         })
                         if len(found) >= limit:
                             break
-    except Exception:
+    except requests.RequestException:
         pass
 
     if len(found) < limit:
@@ -226,6 +232,151 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict]:
                 break
 
     return found[:limit]
+
+
+def get_available_models(headers: dict[str, str]) -> list[str]:
+    global _MODELS_CACHE, _MODELS_CACHE_TS
+    now = time.time()
+    if _MODELS_CACHE and (now - _MODELS_CACHE_TS) < 3600:
+        return _MODELS_CACHE
+    try:
+        r = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=6)
+        if r.status_code == 200:
+            items = r.json().get("data") or []
+            ids = [str(m.get("id")) for m in items if isinstance(m, dict) and m.get("id")]
+            filtered = [
+                mid for mid in ids
+                if not any(skip in mid.lower() for skip in ["whisper", "guard", "tts", "playai", "embed", "allam"])
+            ]
+            if filtered:
+                _MODELS_CACHE = filtered
+                _MODELS_CACHE_TS = now
+                return filtered
+    except requests.RequestException:
+        pass
+    return []
+
+
+def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
+    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
+        return "GROQ_API_KEY set cheyyaledu.", ""
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+
+    candidates = [
+        "llama-3.3-70b-versatile",
+        "llama-3.1-8b-instant",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+    ]
+    for m in get_available_models(headers):
+        if m not in candidates:
+            candidates.append(m)
+
+    last_err = ""
+    for model_name in candidates[:4]:
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": model_name,
+                    "messages": [
+                        {"role": "system", "content": system_msg},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "temperature": 0.4,
+                },
+                timeout=15,
+            )
+            if r.status_code == 200:
+                data = r.json()
+                choices = data.get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    msg = choices[0].get("message") or {}
+                    reply = str(msg.get("content") or "").strip()
+                    if reply:
+                        return reply, model_name
+            last_err = f"({model_name} -> {r.status_code}): {r.text[:160]}"
+            if r.status_code not in (400, 404):
+                return f"Groq API Error {last_err}", ""
+        except requests.RequestException as e:
+            last_err = f"({model_name}): {e}"
+
+    return f"Groq Request Failed {last_err}", ""
+
+
+def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: str) -> tuple[str, str]:
+    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
+        return "GROQ_API_KEY set cheyyaledu.", ""
+
+    import base64
+    mime = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
+    b64_img = base64.b64encode(img_bytes).decode("utf-8")
+    data_url = f"data:{mime};base64,{b64_img}"
+
+    headers = {
+        "Authorization": f"Bearer {GROQ_API_KEY}",
+        "Content-Type": "application/json",
+    }
+    vision_models = [
+        "meta-llama/llama-4-scout-17b-16e-instruct",
+        "meta-llama/llama-4-maverick-17b-128e-instruct",
+    ]
+    for m in vision_models:
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": m,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "You are QueryMind AI. Analyze the uploaded image clearly and provide concise bullet points covering key details, text (if any), and insights.",
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": user_prompt},
+                                {"type": "image_url", "image_url": {"url": data_url}},
+                            ],
+                        },
+                    ],
+                    "temperature": 0.4,
+                },
+                timeout=18,
+            )
+            if r.status_code == 200:
+                choices = r.json().get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    msg = choices[0].get("message") or {}
+                    reply = str(msg.get("content") or "").strip()
+                    if reply:
+                        return reply, m
+        except requests.RequestException:
+            pass
+
+    return call_groq(
+        "You are QueryMind AI. The user uploaded an image file; respond helpfully in bullet points explaining what details they can share or ask about.",
+        f"Uploaded image ({ext}) with instruction: {user_prompt}",
+    )
+
+
+def _trim_session_messages(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    trimmed: list[dict[str, Any]] = []
+    for item in msgs[-6:]:
+        clean_item: dict[str, Any] = {
+            "role": str(item.get("role", "user")),
+            "text": str(item.get("text", ""))[:1800],
+        }
+        if item.get("web_images"):
+            clean_item["web_images"] = list(item["web_images"])[:3]
+        trimmed.append(clean_item)
+    return trimmed
 
 
 TPL = """<!DOCTYPE html>
@@ -245,8 +396,6 @@ TPL = """<!DOCTYPE html>
     min-height: 100vh;
     overflow-x: hidden;
   }
-
-  /* Sidebar */
   .sidebar {
     width: 265px;
     background: #f8fafc;
@@ -259,472 +408,136 @@ TPL = """<!DOCTYPE html>
     transition: transform 0.25s ease;
     z-index: 100;
   }
-  .brand-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 18px;
-  }
-  .brand-title {
-    font-size: 18px;
-    font-weight: 700;
-    color: #111827;
-    display: flex;
-    align-items: center;
-    gap: 8px;
-  }
-  .close-sidebar {
-    display: none;
-    background: none;
-    border: none;
-    font-size: 20px;
-    cursor: pointer;
-    color: #6b7280;
-  }
+  .brand-row { display: flex; align-items: center; justify-content: space-between; margin-bottom: 18px; }
+  .brand-title { font-size: 18px; font-weight: 700; color: #111827; display: flex; align-items: center; gap: 8px; }
+  .close-sidebar { display: none; background: none; border: none; font-size: 20px; cursor: pointer; color: #6b7280; }
   .new-chat-btn {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 8px;
-    width: 100%;
-    padding: 10px 14px;
-    background: #ffffff;
-    border: 1px solid #e5e7eb;
-    border-radius: 10px;
-    color: #374151;
-    font-size: 14px;
-    font-weight: 500;
-    text-decoration: none;
-    margin-bottom: 22px;
+    display: flex; align-items: center; justify-content: center; gap: 8px;
+    width: 100%; padding: 10px 14px; background: #ffffff; border: 1px solid #e5e7eb;
+    border-radius: 10px; color: #374151; font-size: 14px; font-weight: 500;
+    text-decoration: none; margin-bottom: 22px;
   }
   .new-chat-btn:hover { background: #f1f5f9; }
-  .section-lbl {
-    font-size: 12px;
-    font-weight: 600;
-    color: #6b7280;
-    margin-bottom: 10px;
-    padding-left: 4px;
-  }
+  .section-lbl { font-size: 12px; font-weight: 600; color: #6b7280; margin-bottom: 10px; padding-left: 4px; }
   .recent-item {
-    display: block;
-    padding: 9px 14px;
-    border-radius: 999px;
-    font-size: 13.5px;
-    color: #374151;
-    text-decoration: none;
-    margin-bottom: 6px;
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
+    display: block; padding: 9px 14px; border-radius: 999px; font-size: 13.5px;
+    color: #374151; text-decoration: none; margin-bottom: 6px;
+    white-space: nowrap; overflow: hidden; text-overflow: ellipsis;
   }
-  .recent-item.active {
-    background: #eef2ff;
-    color: #1e293b;
-    font-weight: 600;
-  }
+  .recent-item.active { background: #eef2ff; color: #1e293b; font-weight: 600; }
   .recent-row {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 6px;
-    padding: 7px 12px;
-    border-radius: 999px;
-    font-size: 13.5px;
-    color: #374151;
-    margin-bottom: 6px;
+    display: flex; align-items: center; justify-content: space-between; gap: 6px;
+    padding: 7px 12px; border-radius: 999px; font-size: 13.5px; color: #374151; margin-bottom: 6px;
   }
   .recent-row:hover { background: #f1f5f9; }
-  .recent-title {
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    flex: 1;
-  }
+  .recent-title { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; flex: 1; }
   .del-btn {
-    background: none;
-    border: none;
-    color: #9ca3af;
-    font-size: 13px;
-    cursor: pointer;
-    padding: 2px 6px;
-    border-radius: 999px;
-    line-height: 1;
+    background: none; border: none; color: #9ca3af; font-size: 13px;
+    cursor: pointer; padding: 2px 6px; border-radius: 999px; line-height: 1;
   }
-  .del-btn:hover {
-    background: #fee2e2;
-    color: #dc2626;
-  }
-  .sidebar-bottom {
-    border-top: 1px solid #e5e7eb;
-    padding-top: 14px;
-    display: flex;
-    flex-direction: column;
-    gap: 12px;
-  }
+  .del-btn:hover { background: #fee2e2; color: #dc2626; }
+  .sidebar-bottom { border-top: 1px solid #e5e7eb; padding-top: 14px; display: flex; flex-direction: column; gap: 12px; }
   .export-btn {
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    gap: 6px;
-    width: 100%;
-    padding: 9px 12px;
-    background: #ffffff;
-    border: 1px solid #e5e7eb;
-    border-radius: 8px;
-    color: #374151;
-    font-size: 13px;
-    font-weight: 500;
-    text-decoration: none;
+    display: flex; align-items: center; justify-content: center; gap: 6px;
+    width: 100%; padding: 9px 12px; background: #ffffff; border: 1px solid #e5e7eb;
+    border-radius: 8px; color: #374151; font-size: 13px; font-weight: 500; text-decoration: none;
   }
   .profile-box {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    padding: 8px 10px;
-    background: #ffffff;
-    border: 1px solid #e5e7eb;
-    border-radius: 12px;
+    display: flex; align-items: center; gap: 10px; padding: 8px 10px;
+    background: #ffffff; border: 1px solid #e5e7eb; border-radius: 12px;
   }
   .avatar {
-    width: 34px;
-    height: 34px;
-    border-radius: 50%;
-    background: #2563eb;
-    color: #fff;
-    font-size: 12px;
-    font-weight: 700;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    flex-shrink: 0;
+    width: 34px; height: 34px; border-radius: 50%; background: #2563eb; color: #fff;
+    font-size: 12px; font-weight: 700; display: flex; align-items: center; justify-content: center; flex-shrink: 0;
   }
   .profile-info { overflow: hidden; }
   .profile-name { font-size: 13px; font-weight: 700; color: #111827; }
   .profile-email { font-size: 11px; color: #6b7280; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
-
-  /* Main Area */
-  .main {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    align-items: center;
-    padding: 16px 20px 24px;
-    width: 100%;
-  }
-  .mobile-bar {
-    display: none;
-    width: 100%;
-    align-items: center;
-    justify-content: space-between;
-    margin-bottom: 12px;
-  }
-  .menu-btn {
-    background: #f8fafc;
-    border: 1px solid #e5e7eb;
-    border-radius: 8px;
-    padding: 7px 12px;
-    font-size: 16px;
-    cursor: pointer;
-    color: #111827;
-  }
-  .container {
-    width: 100%;
-    max-width: 780px;
-    display: flex;
-    flex-direction: column;
-    flex: 1;
-  }
-
-  /* Navy Hero Banner */
+  .main { flex: 1; display: flex; flex-direction: column; align-items: center; padding: 16px 20px 24px; width: 100%; }
+  .mobile-bar { display: none; width: 100%; align-items: center; justify-content: space-between; margin-bottom: 12px; }
+  .menu-btn { background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 8px; padding: 7px 12px; font-size: 16px; cursor: pointer; color: #111827; }
+  .container { width: 100%; max-width: 780px; display: flex; flex-direction: column; flex: 1; }
   .hero-banner {
     background: linear-gradient(135deg, #0b132b 0%, #111d3a 100%);
-    border-radius: 18px;
-    padding: 26px 28px;
-    color: #ffffff;
-    box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
-    margin-bottom: 22px;
+    border-radius: 18px; padding: 26px 28px; color: #ffffff;
+    box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14); margin-bottom: 22px;
   }
-  .hero-title {
-    font-size: 26px;
-    font-weight: 700;
-    color: #38bdf8;
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    margin-bottom: 8px;
-  }
-  .hero-sub {
-    font-size: 13.5px;
-    color: #cbd5e1;
-    line-height: 1.5;
-  }
-  .divider {
-    height: 1px;
-    background: #f1f5f9;
-    margin-bottom: 20px;
-  }
-
-  /* Chat Messages */
-  .chat-feed {
-    flex: 1;
-    display: flex;
-    flex-direction: column;
-    gap: 16px;
-    margin-bottom: 20px;
-    overflow-y: auto;
-  }
-  .msg-row {
-    display: flex;
-    align-items: flex-start;
-    gap: 12px;
-  }
+  .hero-title { font-size: 26px; font-weight: 700; color: #38bdf8; display: flex; align-items: center; gap: 10px; margin-bottom: 8px; }
+  .hero-sub { font-size: 13.5px; color: #cbd5e1; line-height: 1.5; }
+  .divider { height: 1px; background: #f1f5f9; margin-bottom: 20px; }
+  .chat-feed { flex: 1; display: flex; flex-direction: column; gap: 16px; margin-bottom: 20px; overflow-y: auto; }
+  .msg-row { display: flex; align-items: flex-start; gap: 12px; }
   .msg-row.user { justify-content: flex-end; }
   .bot-icon {
-    width: 30px;
-    height: 30px;
-    border-radius: 8px;
-    background: #fce7f3;
-    color: #db2777;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    font-size: 15px;
-    flex-shrink: 0;
-    margin-top: 2px;
+    width: 30px; height: 30px; border-radius: 8px; background: #fce7f3; color: #db2777;
+    display: flex; align-items: center; justify-content: center; font-size: 15px; flex-shrink: 0; margin-top: 2px;
   }
-  .bubble {
-    font-size: 14.5px;
-    line-height: 1.6;
-    color: #1f2937;
-    max-width: 88%;
-    word-wrap: break-word;
-  }
-  .msg-row.user .bubble {
-    background: #f1f5f9;
-    padding: 10px 16px;
-    border-radius: 16px;
-    color: #111827;
-    white-space: pre-wrap;
-  }
+  .bubble { font-size: 14.5px; line-height: 1.6; color: #1f2937; max-width: 88%; word-wrap: break-word; }
+  .msg-row.user .bubble { background: #f1f5f9; padding: 10px 16px; border-radius: 16px; color: #111827; white-space: pre-wrap; }
   .md-body p { margin-bottom: 8px; }
   .md-body p:last-child { margin-bottom: 0; }
   .md-body ul, .md-body ol { padding-left: 20px; margin-bottom: 8px; }
   .md-body li { margin-bottom: 4px; }
-  .md-body pre {
-    background: #0f172a;
-    color: #e2e8f0;
-    padding: 12px 14px;
-    border-radius: 10px;
-    overflow-x: auto;
-    margin: 10px 0;
-    font-size: 13px;
-    line-height: 1.5;
-  }
-  .md-body code {
-    font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
-    background: #f1f5f9;
-    padding: 2px 5px;
-    border-radius: 5px;
-    font-size: 13px;
-  }
-  .md-body pre code {
-    background: transparent;
-    padding: 0;
-    color: inherit;
-  }
-  .ref-grid {
-    display: grid;
-    grid-template-columns: repeat(auto-fill, minmax(210px, 1fr));
-    gap: 10px;
-    margin-top: 10px;
-    margin-bottom: 10px;
-  }
-  .ref-card {
-    background: #f8fafc;
-    border: 1px solid #e5e7eb;
-    border-radius: 12px;
-    padding: 8px;
-    font-size: 12.5px;
-  }
-  .ref-card img {
-    width: 100%;
-    height: 130px;
-    object-fit: cover;
-    border-radius: 8px;
-    margin-bottom: 6px;
-    display: block;
-  }
-  .ref-badge {
-    display: inline-block;
-    font-size: 11px;
-    font-weight: 600;
-    color: #1d4ed8;
-    background: #eff6ff;
-    padding: 2px 7px;
-    border-radius: 999px;
-    margin-bottom: 4px;
-  }
-  .ref-title {
-    color: #111827;
-    font-weight: 600;
-    display: block;
-    text-decoration: none;
-    margin-top: 2px;
-    word-break: break-word;
-  }
+  .md-body pre { background: #0f172a; color: #e2e8f0; padding: 12px 14px; border-radius: 10px; overflow-x: auto; margin: 10px 0; font-size: 13px; line-height: 1.5; }
+  .md-body code { font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; background: #f1f5f9; padding: 2px 5px; border-radius: 5px; font-size: 13px; }
+  .md-body pre code { background: transparent; padding: 0; color: inherit; }
+  .ref-grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 10px; margin-top: 10px; margin-bottom: 10px; }
+  .ref-card { background: #f8fafc; border: 1px solid #e5e7eb; border-radius: 12px; padding: 8px; font-size: 12.5px; }
+  .ref-card img { width: 100%; height: 130px; object-fit: cover; border-radius: 8px; margin-bottom: 6px; display: block; }
+  .ref-badge { display: inline-block; font-size: 11px; font-weight: 600; color: #1d4ed8; background: #eff6ff; padding: 2px 7px; border-radius: 999px; margin-bottom: 4px; }
+  .ref-title { color: #111827; font-weight: 600; display: block; text-decoration: none; margin-top: 2px; word-break: break-word; }
   .ref-title:hover { text-decoration: underline; }
-
-  /* Pill Input Bar + Inside Mic + Plus Popover + File Chip */
-  .input-wrap {
-    position: relative;
-    margin-top: auto;
-    padding-top: 8px;
-  }
+  .input-wrap { position: relative; margin-top: auto; padding-top: 8px; }
   .file-chip {
-    display: none;
-    align-items: center;
-    gap: 8px;
-    background: #eff6ff;
-    border: 1px solid #bfdbfe;
-    color: #1d4ed8;
-    font-size: 12.5px;
-    font-weight: 500;
-    padding: 6px 12px;
-    border-radius: 999px;
-    margin-bottom: 8px;
-    width: fit-content;
+    display: none; align-items: center; gap: 8px; background: #eff6ff; border: 1px solid #bfdbfe;
+    color: #1d4ed8; font-size: 12.5px; font-weight: 500; padding: 6px 12px; border-radius: 999px;
+    margin-bottom: 8px; width: fit-content;
   }
   .file-chip.show { display: inline-flex; }
-  .file-chip button {
-    background: none;
-    border: none;
-    color: #1d4ed8;
-    font-weight: 700;
-    cursor: pointer;
-    font-size: 13px;
-  }
+  .file-chip button { background: none; border: none; color: #1d4ed8; font-weight: 700; cursor: pointer; font-size: 13px; }
   .plus-menu {
-    display: none;
-    position: absolute;
-    bottom: 54px;
-    left: 0;
-    background: #ffffff;
-    border: 1px solid #e5e7eb;
-    border-radius: 14px;
-    box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
-    padding: 6px;
-    width: 265px;
-    z-index: 80;
+    display: none; position: absolute; bottom: 54px; left: 0; background: #ffffff;
+    border: 1px solid #e5e7eb; border-radius: 14px; box-shadow: 0 12px 28px rgba(15, 23, 42, 0.14);
+    padding: 6px; width: 265px; z-index: 80;
   }
   .plus-menu.open { display: flex; flex-direction: column; gap: 2px; }
   .plus-item {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-    width: 100%;
-    padding: 9px 12px;
-    border: none;
-    background: transparent;
-    border-radius: 10px;
-    font-size: 13.5px;
-    color: #1f2937;
-    text-align: left;
-    cursor: pointer;
+    display: flex; align-items: center; gap: 10px; width: 100%; padding: 9px 12px;
+    border: none; background: transparent; border-radius: 10px; font-size: 13.5px; color: #1f2937;
+    text-align: left; cursor: pointer;
   }
   .plus-item:hover { background: #f1f5f9; }
-  .input-bar {
-    display: flex;
-    align-items: center;
-    gap: 10px;
-  }
+  .input-bar { display: flex; align-items: center; gap: 10px; }
   .circle-btn {
-    width: 38px;
-    height: 38px;
-    border-radius: 50%;
-    border: 1px solid #e5e7eb;
-    background: #ffffff;
-    color: #4b5563;
-    font-size: 20px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
+    width: 38px; height: 38px; border-radius: 50%; border: 1px solid #e5e7eb; background: #ffffff;
+    color: #4b5563; font-size: 20px; display: flex; align-items: center; justify-content: center;
+    cursor: pointer; flex-shrink: 0;
   }
   .circle-btn:hover { background: #f8fafc; }
   .pill-box {
-    flex: 1;
-    display: flex;
-    align-items: center;
-    border-radius: 999px;
-    border: 1px solid #e5e7eb;
-    background: #f8fafc;
-    padding: 2px 10px 2px 16px;
+    flex: 1; display: flex; align-items: center; border-radius: 999px;
+    border: 1px solid #e5e7eb; background: #f8fafc; padding: 2px 10px 2px 16px;
   }
-  .pill-box:focus-within {
-    background: #ffffff;
-    border-color: #93c5fd;
-  }
+  .pill-box:focus-within { background: #ffffff; border-color: #93c5fd; }
   .pill-input {
-    flex: 1;
-    padding: 9px 6px;
-    border: none;
-    background: transparent;
-    font-size: 14.5px;
-    color: #111827;
-    outline: none;
-    min-width: 0;
+    flex: 1; padding: 9px 6px; border: none; background: transparent;
+    font-size: 14.5px; color: #111827; outline: none; min-width: 0;
   }
   .inside-mic-btn {
-    width: 32px;
-    height: 32px;
-    border-radius: 50%;
-    border: none;
-    background: transparent;
-    color: #4b5563;
-    font-size: 16px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
+    width: 32px; height: 32px; border-radius: 50%; border: none; background: transparent;
+    color: #4b5563; font-size: 16px; display: flex; align-items: center; justify-content: center;
+    cursor: pointer; flex-shrink: 0;
   }
   .inside-mic-btn:hover { background: #eef2ff; color: #1d4ed8; }
-  .inside-mic-btn.listening {
-    background: #fee2e2;
-    color: #dc2626;
-  }
+  .inside-mic-btn.listening { background: #fee2e2; color: #dc2626; }
   .send-circle {
-    width: 40px;
-    height: 40px;
-    border-radius: 50%;
-    border: none;
-    background: #2563eb;
-    color: #ffffff;
-    font-size: 16px;
-    display: flex;
-    align-items: center;
-    justify-content: center;
-    cursor: pointer;
-    flex-shrink: 0;
-    box-shadow: 0 4px 10px rgba(37, 99, 235, 0.25);
+    width: 40px; height: 40px; border-radius: 50%; border: none; background: #2563eb;
+    color: #ffffff; font-size: 16px; display: flex; align-items: center; justify-content: center;
+    cursor: pointer; flex-shrink: 0; box-shadow: 0 4px 10px rgba(37, 99, 235, 0.25);
   }
-  .overlay {
-    display: none;
-    position: fixed;
-    inset: 0;
-    background: rgba(0, 0, 0, 0.35);
-    z-index: 90;
-  }
-
+  .overlay { display: none; position: fixed; inset: 0; background: rgba(0, 0, 0, 0.35); z-index: 90; }
   @media (max-width: 768px) {
-    .sidebar {
-      position: fixed;
-      top: 0;
-      left: 0;
-      bottom: 0;
-      transform: translateX(-100%);
-    }
+    .sidebar { position: fixed; top: 0; left: 0; bottom: 0; transform: translateX(-100%); }
     .sidebar.open { transform: translateX(0); }
     .overlay.open { display: block; }
     .close-sidebar { display: block; }
@@ -954,150 +767,13 @@ TPL = """<!DOCTYPE html>
 </html>"""
 
 
-def get_available_models(headers: dict) -> list:
-    now = time.time()
-    if _MODEL_CACHE["models"] and (now - _MODEL_CACHE["ts"]) < 3600:
-        return _MODEL_CACHE["models"]
-    try:
-        r = requests.get("https://api.groq.com/openai/v1/models", headers=headers, timeout=6)
-        if r.status_code == 200:
-            items = r.json().get("data", [])
-            ids = [m.get("id") for m in items if m.get("id")]
-            filtered = [
-                mid for mid in ids
-                if not any(skip in mid.lower() for skip in ["whisper", "guard", "tts", "playai", "embed", "allam"])
-            ]
-            if filtered:
-                _MODEL_CACHE["models"] = filtered
-                _MODEL_CACHE["ts"] = now
-                return filtered
-    except Exception:
-        pass
-    return []
-
-
-def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
-    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
-        return "GROQ_API_KEY set cheyyaledu.", ""
-
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json",
-    }
-
-    candidates = [
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant",
-        "openai/gpt-oss-120b",
-        "openai/gpt-oss-20b",
-    ]
-    for m in get_available_models(headers):
-        if m not in candidates:
-            candidates.append(m)
-
-    last_err = ""
-    for model_name in candidates[:4]:
-        try:
-            r = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers=headers,
-                json={
-                    "model": model_name,
-                    "messages": [
-                        {"role": "system", "content": system_msg},
-                        {"role": "user", "content": user_msg},
-                    ],
-                    "temperature": 0.4,
-                },
-                timeout=15,
-            )
-            if r.status_code == 200:
-                data = r.json()
-                reply = data["choices"][0]["message"]["content"].strip()
-                return reply, model_name
-            last_err = f"({model_name} -> {r.status_code}): {r.text[:160]}"
-            if r.status_code not in (400, 404):
-                return f"Groq API Error {last_err}", ""
-        except Exception as e:
-            last_err = f"({model_name}): {e}"
-
-    return f"Groq Request Failed {last_err}", ""
-
-
-def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: str) -> tuple[str, str]:
-    if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
-        return "GROQ_API_KEY set cheyyaledu.", ""
-
-    mime = "image/jpeg" if ext in (".jpg", ".jpeg") else "image/png"
-    b64_img = base64.b64encode(img_bytes).decode("utf-8")
-    data_url = f"data:{mime};base64,{b64_img}"
-
-    headers = {
-        "Authorization": f"Bearer {GROQ_API_KEY}",
-        "Content-Type": "application/json",
-    }
-    vision_models = [
-        "meta-llama/llama-4-scout-17b-16e-instruct",
-        "meta-llama/llama-4-maverick-17b-128e-instruct",
-    ]
-    for m in vision_models:
-        try:
-            r = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers=headers,
-                json={
-                    "model": m,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": "You are QueryMind AI. Analyze the uploaded image clearly and provide concise bullet points covering key details, text (if any), and insights.",
-                        },
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": user_prompt},
-                                {"type": "image_url", "image_url": {"url": data_url}},
-                            ],
-                        },
-                    ],
-                    "temperature": 0.4,
-                },
-                timeout=18,
-            )
-            if r.status_code == 200:
-                reply = r.json()["choices"][0]["message"]["content"].strip()
-                return reply, m
-        except Exception:
-            pass
-
-    return call_groq(
-        "You are QueryMind AI. The user uploaded an image file; respond helpfully in bullet points explaining what details they can share or ask about.",
-        f"Uploaded image ({ext}) with instruction: {user_prompt}",
-    )
-
-
-def _trim_session_messages(msgs: list) -> list:
-    trimmed = []
-    for item in msgs[-6:]:
-        clean_item = {
-            "role": item.get("role", "user"),
-            "text": str(item.get("text", ""))[:1800],
-        }
-        if item.get("web_images"):
-            clean_item["web_images"] = item.get("web_images")[:3]
-        trimmed.append(clean_item)
-    return trimmed
-
-
 @app.route("/", methods=["GET", "POST"])
 def home():
     try:
-        messages = session.get("messages", [])
-        if not isinstance(messages, list):
-            messages = []
-        recent_titles = session.get("recent_titles", [])
-        if not isinstance(recent_titles, list):
-            recent_titles = []
+        raw_messages = session.get("messages", [])
+        messages: list[dict[str, Any]] = raw_messages if isinstance(raw_messages, list) else []
+        raw_titles = session.get("recent_titles", [])
+        recent_titles: list[str] = [str(t) for t in raw_titles] if isinstance(raw_titles, list) else []
     except Exception:
         session.clear()
         messages = []
@@ -1107,11 +783,11 @@ def home():
         try:
             q = (request.form.get("prompt") or "").strip()
             up_file = request.files.get("upload_file")
-            fname = (up_file.filename or "").strip() if up_file else ""
+            fname = (up_file.filename or "").strip() if up_file is not None else ""
             ext = os.path.splitext(fname.lower())[1] if fname else ""
-            has_file = bool(up_file and fname and ext in ALLOWED_EXTS)
+            has_file = bool(up_file is not None and fname and ext in ALLOWED_EXTS)
 
-            if has_file:
+            if has_file and up_file is not None:
                 user_prompt = q or "Summarize this file in clear bullet points"
                 messages.append({"role": "user", "text": f"📎 **{fname}**\n{user_prompt}"})
                 if len(messages) == 1:
@@ -1239,7 +915,8 @@ def new_chat():
 
 @app.route("/delete/<int:idx>", methods=["POST"])
 def delete_chat(idx: int):
-    recent_titles = session.get("recent_titles", [])
+    raw_titles = session.get("recent_titles", [])
+    recent_titles = list(raw_titles) if isinstance(raw_titles, list) else []
     if 0 <= idx < len(recent_titles):
         recent_titles.pop(idx)
         session["recent_titles"] = recent_titles
@@ -1250,11 +927,12 @@ def delete_chat(idx: int):
 
 @app.route("/export")
 def export_chat():
-    messages = session.get("messages", [])
+    raw_messages = session.get("messages", [])
+    messages = raw_messages if isinstance(raw_messages, list) else []
     lines = ["# QueryMind AI Chat Export\n"]
     for m in messages:
-        who = "You" if m["role"] == "user" else "QueryMind AI"
-        lines.append(f"**{who}:** {m['text']}\n")
+        who = "You" if m.get("role") == "user" else "QueryMind AI"
+        lines.append(f"**{who}:** {m.get('text', '')}\n")
     return Response(
         "\n".join(lines),
         mimetype="text/markdown",
@@ -1263,7 +941,7 @@ def export_chat():
 
 
 @app.errorhandler(500)
-def handle_500(err):
+def handle_500(err: Any):
     session.clear()
     return redirect(url_for("home"))
 
