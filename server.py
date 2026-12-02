@@ -104,6 +104,23 @@ def _is_rate_limit_image(img_bytes: bytes) -> bool:
     return False
 
 
+def build_three_subject_variants(base_prompt: str, base_seed: int) -> list[dict]:
+    clean_base = base_prompt.strip()
+    styles = [
+        ("Variation 1 • Wide View", f"{clean_base}, wide composition, natural daylight, crisp focus"),
+        ("Variation 2 • Close-Up", f"{clean_base}, close-up detailed angle, warm golden hour lighting, sharp texture"),
+        ("Variation 3 • Artistic Mood", f"{clean_base}, atmospheric artistic framing, soft depth of field, rich colors"),
+    ]
+    variants = []
+    for idx, (label, full_p) in enumerate(styles):
+        variants.append({
+            "label": label,
+            "prompt": full_p,
+            "seed": (base_seed + idx * 137) % 999999 + 1,
+        })
+    return variants
+
+
 def fetch_image_with_fallback(prompt: str, seed: int) -> tuple[str | None, str]:
     clean_prompt = f"{prompt}, centered subject, crisp focus"
     enc = urllib.parse.quote(clean_prompt)
@@ -414,7 +431,7 @@ TPL = """<!DOCTYPE html>
     font-size: 14.5px;
     line-height: 1.6;
     color: #1f2937;
-    max-width: 88%;
+    max-width: 92%;
     word-wrap: break-word;
   }
   .msg-row.user .bubble {
@@ -450,34 +467,51 @@ TPL = """<!DOCTYPE html>
     padding: 0;
     color: inherit;
   }
-  .gen-img-box {
+  .gen-img-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 12px;
     margin-top: 10px;
+    width: 100%;
+  }
+  .gen-img-box {
     background: #f8fafc;
     border: 1px solid #e5e7eb;
     border-radius: 14px;
-    padding: 12px;
-    max-width: 480px;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .gen-img-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: #1d4ed8;
+    margin-bottom: 6px;
   }
   .gen-img-box img {
     width: 100%;
+    height: 150px;
+    object-fit: cover;
     border-radius: 10px;
     display: block;
   }
   .img-status {
-    font-size: 12.5px;
+    font-size: 12px;
     color: #4b5563;
     margin-top: 6px;
   }
   .retry-btn {
     margin-top: 8px;
-    padding: 6px 12px;
+    padding: 5px 10px;
     border-radius: 8px;
     border: 1px solid #cbd5e1;
     background: #ffffff;
     color: #1e293b;
-    font-size: 12.5px;
+    font-size: 12px;
     font-weight: 600;
     cursor: pointer;
+    width: fit-content;
   }
   .retry-btn:hover { background: #f1f5f9; }
 
@@ -640,6 +674,7 @@ TPL = """<!DOCTYPE html>
     .hero-banner { padding: 20px 18px; border-radius: 16px; }
     .hero-title { font-size: 21px; }
     .hero-sub { font-size: 12.5px; }
+    .gen-img-grid { grid-template-columns: 1fr; }
   }
 </style>
 </head>
@@ -713,9 +748,14 @@ TPL = """<!DOCTYPE html>
           <div class="bubble">
             <div class="md-body raw-md">{{ m.text }}</div>
 
-            {% if m.img_prompt %}
-            <div class="gen-img-box" data-prompt="{{ m.img_prompt }}" data-seed="{{ m.img_seed }}">
-              <div class="img-status">Generating AI image...</div>
+            {% if m.img_items %}
+            <div class="gen-img-grid">
+              {% for v in m.img_items %}
+              <div class="gen-img-box" data-prompt="{{ v.prompt }}" data-seed="{{ v.seed }}" data-label="{{ v.label }}">
+                <div class="gen-img-label">{{ v.label }}</div>
+                <div class="img-status">Generating AI image...</div>
+              </div>
+              {% endfor %}
             </div>
             {% endif %}
           </div>
@@ -840,8 +880,9 @@ TPL = """<!DOCTYPE html>
   });
   async function loadGeneratedBox(box) {
     const prompt = box.getAttribute('data-prompt');
+    const label = box.getAttribute('data-label') || 'AI Image';
     const seed = box.getAttribute('data-seed') || String(Math.floor(Math.random() * 999999));
-    box.innerHTML = '<div class="img-status">⏳ Generating AI visual...</div>';
+    box.innerHTML = `<div class="gen-img-label">${label}</div><div class="img-status">⏳ Generating AI visual...</div>`;
     try {
       const res = await fetch('/api/image', {
         method: 'POST',
@@ -851,8 +892,9 @@ TPL = """<!DOCTYPE html>
       const data = await res.json();
       if (data.ok && data.image_data_url) {
         box.innerHTML = `
-          <img src="${data.image_data_url}" alt="Generated Visual">
-          <div class="img-status">Generated via ${data.provider}</div>
+          <div class="gen-img-label">${label}</div>
+          <img src="${data.image_data_url}" alt="${label}">
+          <div class="img-status">Via ${data.provider}</div>
         `;
         return;
       }
@@ -860,7 +902,8 @@ TPL = """<!DOCTYPE html>
 
     const directUrl = `https://image.pollinations.ai/prompt/${encodeURIComponent(prompt)}?width=768&height=512&seed=${seed}&model=flux&nologo=true`;
     box.innerHTML = `
-      <img src="${directUrl}" alt="Generated Visual" onload="this.nextElementSibling.textContent='Loaded via direct stream'" onerror="this.style.display='none'; this.nextElementSibling.textContent='⚠️ Image service busy right now — tap Retry AI Image.';">
+      <div class="gen-img-label">${label}</div>
+      <img src="${directUrl}" alt="${label}" onload="this.nextElementSibling.textContent='Loaded via direct stream'" onerror="this.style.display='none'; this.nextElementSibling.textContent='⚠️ Image service busy right now — tap Retry AI Image.';">
       <div class="img-status">⏳ Trying direct stream...</div>
       <button type="button" class="retry-btn" onclick="loadGeneratedBox(this.parentElement)">🔄 Retry AI Image</button>
     `;
@@ -1121,12 +1164,12 @@ def home():
                 enhanced_prompt, model_used = call_groq(sys_prompt, q)
                 if not model_used:
                     enhanced_prompt = q
-                seed = random.randint(1, 999999)
+                base_seed = random.randint(1, 999999)
+                img_items = build_three_subject_variants(enhanced_prompt, base_seed)
                 messages.append({
                     "role": "assistant",
                     "text": f"**Visual Prompt:** {enhanced_prompt}",
-                    "img_prompt": enhanced_prompt,
-                    "img_seed": seed,
+                    "img_items": img_items,
                 })
             else:
                 ist_now = get_current_ist_str()
