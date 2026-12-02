@@ -38,6 +38,32 @@ ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
 _MODEL_CACHE = {"models": [], "ts": 0.0}
 
 
+def detect_language_label(text: str) -> str:
+    """Detect user's language from script or phrasing so replies match automatically."""
+    if not text or not text.strip():
+        return "English"
+    sample = text.strip()
+    if any("\u0c00" <= ch <= "\u0c7f" for ch in sample):
+        return "Telugu"
+    if any("\u0900" <= ch <= "\u097f" for ch in sample):
+        return "Hindi"
+    if any("\u0b80" <= ch <= "\u0bff" for ch in sample):
+        return "Tamil"
+    if any("\u0c80" <= ch <= "\u0cff" for ch in sample):
+        return "Kannada"
+    if any("\u0d00" <= ch <= "\u0d7f" for ch in sample):
+        return "Malayalam"
+    if any("\u0980" <= ch <= "\u09ff" for ch in sample):
+        return "Bengali"
+    if any("\u0a80" <= ch <= "\u0aff" for ch in sample):
+        return "Gujarati"
+    if any("\u0a00" <= ch <= "\u0a7f" for ch in sample):
+        return "Punjabi"
+    if any("\u0600" <= ch <= "\u06ff" for ch in sample):
+        return "Arabic or Urdu"
+    return "the same language as the user's message (defaulting to English if standard English)"
+
+
 def get_current_ist_str() -> str:
     now_ist = datetime.now(IST)
     return now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
@@ -994,7 +1020,7 @@ def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
     return f"Groq Request Failed {last_err}", ""
 
 
-def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: str) -> tuple[str, str]:
+def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: str, lang_label: str) -> tuple[str, str]:
     if not GROQ_API_KEY or not GROQ_API_KEY.startswith("gsk_"):
         return "GROQ_API_KEY set cheyyaledu.", ""
 
@@ -1020,7 +1046,11 @@ def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: st
                     "messages": [
                         {
                             "role": "system",
-                            "content": "You are QueryMind AI. Analyze the uploaded image clearly and provide concise bullet points covering key details, text (if any), and insights.",
+                            "content": (
+                                "You are QueryMind AI. Auto-detect the user's language and reply in "
+                                f"{lang_label}. Analyze the uploaded image clearly and provide concise bullet points "
+                                "covering key details, text (if any), and insights."
+                            ),
                         },
                         {
                             "role": "user",
@@ -1041,7 +1071,8 @@ def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: st
             pass
 
     return call_groq(
-        "You are QueryMind AI. The user uploaded an image file; respond helpfully in bullet points explaining what details they can share or ask about.",
+        f"You are QueryMind AI. Auto-detect the user's language and reply in {lang_label}. "
+        "The user uploaded an image file; respond helpfully in bullet points explaining what details they can share or ask about.",
         f"Uploaded image ({ext}) with instruction: {user_prompt}",
     )
 
@@ -1086,13 +1117,14 @@ def home():
 
         if has_file:
             user_prompt = q or "Summarize this file in clear bullet points"
+            lang_label = detect_language_label(user_prompt)
             messages.append({"role": "user", "text": f"📎 **{fname}**\n{user_prompt}"})
             if len(messages) == 1:
                 recent_titles = ([f"File: {fname[:22]}"] + recent_titles)[:5]
 
             if ext in (".png", ".jpg", ".jpeg"):
                 img_bytes = up_file.read()
-                ans, model_used = analyze_uploaded_image_with_groq(img_bytes, ext, user_prompt)
+                ans, model_used = analyze_uploaded_image_with_groq(img_bytes, ext, user_prompt, lang_label)
                 tag = f"\n\n*[Image Analysis • Model: {model_used}]*" if model_used else ""
                 messages.append({"role": "assistant", "text": f"{ans}{tag}"})
             else:
@@ -1106,6 +1138,7 @@ def home():
                     else:
                         sys_prompt = (
                             "You are QueryMind AI, an expert document analyst. "
+                            f"Auto-detect the user's language and reply in {lang_label}. "
                             "Provide a clear, well-structured bullet-point summary of the uploaded file content. "
                             "Use concise bold lead-ins for each bullet point and highlight key takeaways."
                         )
@@ -1127,6 +1160,7 @@ def home():
             session["recent_titles"] = recent_titles
 
         elif q:
+            lang_label = detect_language_label(q)
             messages.append({"role": "user", "text": q})
             if len(messages) == 1:
                 recent_titles = ([q[:28]] + recent_titles)[:5]
@@ -1147,7 +1181,9 @@ def home():
                 })
             elif is_disease_q and not is_img:
                 sys_prompt = (
-                    "You are QueryMind AI Health Assistant. Based on the user's symptoms or health query, "
+                    "You are QueryMind AI Health Assistant. "
+                    f"Auto-detect the user's language and reply in {lang_label}. "
+                    "Based on the user's symptoms or health query, "
                     "list possible conditions/causes in clear bullet points, suggested self-care/precautions, "
                     "and red-flag symptoms requiring urgent medical care. Always include a brief note that this "
                     "is informational and not a medical diagnosis—consult a qualified doctor."
@@ -1176,8 +1212,9 @@ def home():
                 sys_prompt = (
                     f"You are QueryMind AI, a helpful, direct AI assistant. "
                     f"Current date and time in India (IST) is {ist_now}. "
+                    f"Auto-detect the language of the user's question and reply naturally in {lang_label} "
+                    "(unless the user explicitly asks to translate or answer in another language). "
                     "Answer the user's question directly, accurately, and clearly without extra web search suggestions or filler. "
-                    "Respond in English unless the user explicitly asks in another language. "
                     "Use clean Markdown formatting and fenced code blocks (```language) whenever providing code."
                 )
                 ans, model_used = call_groq(sys_prompt, q)
