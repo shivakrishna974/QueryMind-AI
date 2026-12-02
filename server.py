@@ -30,8 +30,13 @@ app.config["MAX_CONTENT_LENGTH"] = 10 * 1024 * 1024  # 10 MB upload limit
 GROQ_API_KEY = os.environ.get("GROQ_API_KEY", "").strip()
 POLLINATIONS_API_KEY = os.environ.get(
     "POLLINATIONS_API_KEY", "sk_LtbEBcuxcVZZlQcQJgLRIcibEBatMbBJ"
+
 ).strip()
 HF_TOKEN = os.environ.get("HF_TOKEN", "").strip()
+RANDOM_API_KEY = os.environ.get(
+    "RANDOM_API_KEY", "jan3DjW8QXkVoMY3wJ0Txmy24tzDEKN0"
+).strip()
+
 
 IST = timezone(timedelta(hours=5, minutes=30))
 ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg"}
