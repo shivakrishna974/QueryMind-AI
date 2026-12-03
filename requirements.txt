@@ -1,6 +1,6 @@
 ﻿flask
-requests
 gunicorn
+requests
 pypdf
 python-docx
 python-pptx
