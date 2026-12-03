@@ -46,6 +46,24 @@ def get_groq_api_key() -> str:
     return ""
 
 
+def get_unsplash_access_key() -> str:
+    """Read UNSPLASH_ACCESS_KEY from environment variable or local .streamlit/secrets.toml."""
+    env_key = (os.environ.get("UNSPLASH_ACCESS_KEY") or "").strip()
+    if env_key:
+        return env_key
+    try:
+        secrets_path = os.path.join(".streamlit", "secrets.toml")
+        if os.path.exists(secrets_path):
+            with open(secrets_path, "r", encoding="utf-8") as f:
+                for line in f:
+                    m = re.match(r'^\s*UNSPLASH_ACCESS_KEY\s*=\s*["\']?([^"\'\r\n]+)["\']?\s*$', line)
+                    if m and m.group(1).strip():
+                        return m.group(1).strip()
+    except Exception:
+        pass
+    return ""
+
+
 def get_current_ist_str() -> str:
     now_ist = datetime.now(IST)
     return now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
@@ -228,45 +246,46 @@ def _is_usable_image_url(url: str) -> bool:
     return True
 
 
-def _search_wikimedia_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
+def _search_unsplash_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
+    access_key = get_unsplash_access_key()
+    if not access_key:
+        return []
     items: list[dict[str, str]] = []
-    offset_val = random.choice([0, 4, 8])
+    page_num = random.randint(1, 3)
     try:
-        wm = requests.get(
-            "https://commons.wikimedia.org/w/api.php",
+        resp = requests.get(
+            "https://api.unsplash.com/search/photos",
             params={
-                "action": "query",
-                "generator": "search",
-                "gsrsearch": clean_q,
-                "gsrnamespace": "6",
-                "gsrlimit": "10",
-                "gsroffset": str(offset_val),
-                "prop": "imageinfo",
-                "iiprop": "url",
-                "iiurlwidth": "800",
-                "format": "json",
+                "query": clean_q,
+                "page": str(page_num),
+                "per_page": str(max(limit, 6)),
+                "content_filter": "high",
             },
-            headers={"User-Agent": "QueryMindAI/1.0"},
+            headers={
+                "Authorization": f"Client-ID {access_key}",
+                "Accept-Version": "v1",
+                "User-Agent": "QueryMindAI/1.0",
+            },
             timeout=7,
         )
-        if wm.status_code == 200:
-            pages = (wm.json().get("query") or {}).get("pages") or {}
-            for page in pages.values():
-                if not isinstance(page, dict):
+        if resp.status_code == 200:
+            photos = (resp.json() or {}).get("results") or []
+            for idx, p in enumerate(photos):
+                if not isinstance(p, dict):
                     continue
-                ii_list = page.get("imageinfo") or []
-                if ii_list and isinstance(ii_list[0], dict):
-                    img_u = str(ii_list[0].get("thumburl") or ii_list[0].get("url") or "").strip()
-                    if _is_usable_image_url(img_u):
-                        title_clean = str(page.get("title") or "").replace("File:", "").strip()
-                        items.append({
-                            "source": "Wikimedia Commons",
-                            "title": (title_clean or f"{clean_q.title()} #{len(items) + 1}")[:70],
-                            "img_url": img_u,
-                            "page_url": str(ii_list[0].get("descriptionurl") or img_u),
-                        })
-                        if len(items) >= limit:
-                            break
+                urls = p.get("urls") or {}
+                img_u = str(urls.get("regular") or urls.get("small") or urls.get("full") or "").strip()
+                if _is_usable_image_url(img_u):
+                    title_s = str(p.get("alt_description") or p.get("description") or f"{clean_q.title()} #{idx + 1}").strip()
+                    links = p.get("links") or {}
+                    items.append({
+                        "source": "Unsplash",
+                        "title": title_s[:70],
+                        "img_url": img_u,
+                        "page_url": str(links.get("html") or img_u),
+                    })
+                    if len(items) >= limit:
+                        break
     except Exception:
         pass
     return items[:limit]
@@ -359,7 +378,7 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
     existing_urls: set[str] = set()
 
-    for fetcher in (_search_wikimedia_browser_images, _search_ddg_browser_images, _search_openverse_browser_images):
+    for fetcher in (_search_unsplash_images, _search_ddg_browser_images, _search_openverse_browser_images):
         if len(items) >= cap:
             break
         for it in fetcher(term, limit=cap - len(items)):
@@ -748,7 +767,6 @@ UI_TPL = """<!DOCTYPE html>
     flex-shrink: 0;
   }
 
-  /* Equal 3-Column Grid With Overflow Protection */
   .img-grid {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -802,7 +820,6 @@ UI_TPL = """<!DOCTYPE html>
   }
   .img-btn:hover { background: #e2e8f0; }
 
-  /* Preview Modal */
   .modal-backdrop {
     display: none;
     position: fixed;
