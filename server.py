@@ -1,5 +1,6 @@
 import os
 import io
+import uuid
 import html
 import base64
 import re
@@ -517,7 +518,6 @@ UI_TPL = """<!DOCTYPE html>
     min-height: 100vh;
     display: flex;
   }
-  /* Left Sidebar */
   .sidebar {
     width: 265px;
     min-width: 265px;
@@ -555,6 +555,12 @@ UI_TPL = """<!DOCTYPE html>
     color: #64748b;
     padding: 4px 10px 8px 10px;
   }
+  .recent-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-bottom: 6px;
+  }
   .recent-item {
     display: flex;
     align-items: center;
@@ -563,18 +569,41 @@ UI_TPL = """<!DOCTYPE html>
     border-radius: 999px;
     font-size: 13px;
     color: #1e293b;
-    margin-bottom: 6px;
     cursor: pointer;
     border: none;
-    width: 100%;
+    flex: 1;
+    min-width: 0;
     text-align: left;
     background: transparent;
+  }
+  .recent-item span:first-child {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
   }
   .recent-item.active {
     background: #e8eefc;
     font-weight: 600;
   }
   .recent-item:hover { background: #eef2f6; }
+  .del-chat-btn {
+    width: 26px;
+    height: 26px;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: #64748b;
+    font-size: 15px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .del-chat-btn:hover {
+    background: #fee2e2;
+    color: #dc2626;
+  }
   .export-btn {
     margin-top: 14px;
     width: 100%;
@@ -616,7 +645,6 @@ UI_TPL = """<!DOCTYPE html>
   .profile-name { font-size: 13px; font-weight: 600; color: #0f172a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
   .profile-sub { font-size: 11px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
 
-  /* Main Content */
   .main {
     flex: 1;
     max-width: 920px;
@@ -707,7 +735,6 @@ UI_TPL = """<!DOCTYPE html>
     text-overflow: ellipsis;
   }
 
-  /* Bottom Input Bar */
   .composer-form {
     display: flex;
     align-items: center;
@@ -791,12 +818,16 @@ UI_TPL = """<!DOCTYPE html>
       <div class="brand">✦ QueryMind AI</div>
       <a class="new-chat-btn" href="/new">📝 New chat</a>
       <div class="recent-label">Recent</div>
-      <button type="button" class="recent-item active" onclick="fillPrompt('New Chat')">
-        <span>New Chat</span><span>&gt;</span>
-      </button>
-      <button type="button" class="recent-item" onclick="fillPrompt('good evening images')">
-        <span>good evening images</span><span>&gt;</span>
-      </button>
+      {% for chat in session.get("recent_chats", []) %}
+      <div class="recent-row">
+        <button type="button" class="recent-item {% if loop.first %}active{% endif %}" onclick="fillPrompt('{{ chat.prompt or chat.title }}')">
+          <span>{{ chat.title }}</span><span>&gt;</span>
+        </button>
+        <form method="POST" action="/delete_chat/{{ chat.id }}" style="margin:0;">
+          <button type="submit" class="del-chat-btn" title="Delete chat">×</button>
+        </form>
+      </div>
+      {% endfor %}
       <button type="button" class="export-btn" onclick="exportChat()">⬇️ Export Chat (.md)</button>
     </div>
 
@@ -900,9 +931,23 @@ def home():
     answer = ""
     web_images: list[dict[str, str]] = []
 
+    if "recent_chats" not in session or not isinstance(session["recent_chats"], list):
+        session["recent_chats"] = [
+            {"id": "default", "title": "New Chat", "prompt": ""}
+        ]
+
     if request.method == "POST":
         q = (request.form.get("prompt") or "").strip()
         uploaded = request.files.get("doc_file")
+
+        if q and not any(c.get("title") == q[:28] for c in session["recent_chats"]):
+            session["recent_chats"].insert(0, {
+                "id": str(uuid.uuid4())[:8],
+                "title": q[:28],
+                "prompt": q,
+            })
+            session["recent_chats"] = session["recent_chats"][:8]
+            session.modified = True
 
         if uploaded and uploaded.filename:
             ext = os.path.splitext(uploaded.filename)[1].lower()
@@ -940,6 +985,16 @@ def home():
                 answer = f"{ans}\n\n[Model: {model_used}]" if model_used else ans
 
     return render_template_string(UI_TPL, answer=answer, web_images=web_images)
+
+
+@app.route("/delete_chat/<chat_id>", methods=["POST"])
+def delete_chat(chat_id: str):
+    chats = session.get("recent_chats") or []
+    session["recent_chats"] = [c for c in chats if c.get("id") != chat_id]
+    if not session["recent_chats"]:
+        session["recent_chats"] = [{"id": "default", "title": "New Chat", "prompt": ""}]
+    session.modified = True
+    return redirect(url_for("home"))
 
 
 @app.route("/new")
