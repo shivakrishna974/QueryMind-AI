@@ -51,6 +51,15 @@ def get_current_ist_str() -> str:
     return now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
 
 
+def format_inline_markdown(text: str) -> str:
+    """Convert basic **bold** markdown safely into HTML."""
+    escaped = re.sub(r"&", "&amp;", text or "")
+    escaped = re.sub(r"<", "&lt;", escaped)
+    escaped = re.sub(r">", "&gt;", escaped)
+    escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+    return escaped
+
+
 def extract_document_text(file_storage: Any, ext: str, max_chars: int = 18000) -> tuple[str, str]:
     raw: bytes = file_storage.read()
     if ext == ".txt":
@@ -207,21 +216,21 @@ def _normalize_image_query(raw_query: str) -> str:
     compact = re.sub(r"\s+", " ", stripped).strip()
     if compact.lower() == "good evening":
         return "good evening sunset sky"
-    return compact or raw_query.strip() or "sunset sky"
+    return compact or "sunset nature"
 
 
 def _is_usable_image_url(url: str) -> bool:
     if not url or not url.startswith(("http://", "https://")):
         return False
     low = url.lower()
-    if any(bad in low for bad in ["placeholder", "blank.gif", "1x1", "pixel", "sprite", "data:image"]):
+    if any(bad in low for bad in ["placeholder", "blank.gif", "1x1", "pixel", "sprite", "data:image", ".tif", ".tiff"]):
         return False
     return True
 
 
 def _search_wikimedia_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
-    offset_val = random.choice([0, 5, 10])
+    offset_val = random.choice([0, 4, 8])
     try:
         wm = requests.get(
             "https://commons.wikimedia.org/w/api.php",
@@ -672,6 +681,7 @@ UI_TPL = """<!DOCTYPE html>
   .main {
     flex: 1;
     max-width: 920px;
+    min-width: 0;
     margin: 0 auto;
     padding: 36px 28px 60px 28px;
   }
@@ -701,14 +711,30 @@ UI_TPL = """<!DOCTYPE html>
     background: #e2e8f0;
     margin: 18px 0 24px 0;
   }
-  .greet-row {
-    display: flex;
-    align-items: center;
-    gap: 12px;
-    padding: 14px 4px;
+  .chat-thread {
+    border: 1px solid #e2e8f0;
+    border-radius: 16px;
+    background: #f8fafc;
+    padding: 16px;
     margin-bottom: 18px;
-    font-size: 15px;
+  }
+  .user-bubble {
+    background: #e8eefc;
+    color: #0f172a;
+    border-radius: 12px;
+    padding: 10px 14px;
+    font-size: 14px;
+    font-weight: 600;
+    margin-bottom: 12px;
+  }
+  .bot-bubble {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    font-size: 14px;
+    line-height: 1.55;
     color: #1e293b;
+    white-space: pre-wrap;
   }
   .bot-badge {
     width: 30px;
@@ -721,31 +747,29 @@ UI_TPL = """<!DOCTYPE html>
     font-size: 16px;
     flex-shrink: 0;
   }
-  .msg-box {
-    background: #f8fafc;
-    border: 1px solid #e2e8f0;
-    border-radius: 14px;
-    padding: 14px 16px;
-    margin-bottom: 18px;
-    white-space: pre-wrap;
-    font-size: 14px;
-    line-height: 1.5;
-  }
+
+  /* Equal 3-Column Grid With Overflow Protection */
   .img-grid {
     display: grid;
-    grid-template-columns: repeat(3, 1fr);
+    grid-template-columns: repeat(3, minmax(0, 1fr));
     gap: 14px;
-    margin-bottom: 20px;
+    margin-top: 14px;
+    width: 100%;
   }
   .img-card {
     border: 1px solid #e2e8f0;
     border-radius: 12px;
     padding: 8px;
     background: #ffffff;
+    min-width: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
   }
   .img-card img {
     width: 100%;
-    height: 170px;
+    height: 155px;
     object-fit: cover;
     border-radius: 8px;
     display: block;
@@ -757,6 +781,60 @@ UI_TPL = """<!DOCTYPE html>
     white-space: nowrap;
     overflow: hidden;
     text-overflow: ellipsis;
+  }
+  .img-actions {
+    display: flex;
+    gap: 8px;
+    margin-top: 8px;
+  }
+  .img-btn {
+    flex: 1;
+    padding: 6px 8px;
+    border-radius: 8px;
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    color: #0f172a;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+    text-align: center;
+  }
+  .img-btn:hover { background: #e2e8f0; }
+
+  /* Preview Modal */
+  .modal-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.72);
+    z-index: 999;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-box {
+    background: #ffffff;
+    border-radius: 16px;
+    max-width: 720px;
+    width: 100%;
+    padding: 16px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+  }
+  .modal-box img {
+    width: 100%;
+    max-height: 70vh;
+    object-fit: contain;
+    border-radius: 10px;
+    background: #0f172a;
+  }
+  .modal-footer {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-top: 12px;
+    gap: 10px;
   }
 
   .composer-form {
@@ -875,27 +953,30 @@ UI_TPL = """<!DOCTYPE html>
 
     <div class="divider"></div>
 
-    {% if not answer and not web_images %}
-    <div class="greet-row">
-      <div class="bot-badge">🧠</div>
-      <div>Hi! This is <b>QueryMind AI</b>. Type any name, topic, or question — I'll auto-detect images and help you.</div>
-    </div>
-    {% endif %}
-
-    {% if answer %}
-    <div class="msg-box" id="answerBox">{{ answer }}</div>
-    {% endif %}
-
-    {% if web_images %}
-    <div class="img-grid">
-      {% for item in web_images %}
-      <div class="img-card">
-        <img src="{{ item.img_url }}" alt="{{ item.title }}" onerror="this.style.display='none'">
-        <div class="img-cap">{{ item.source }} • {{ item.title }}</div>
+    <div class="chat-thread" id="chatThread">
+      {% if user_prompt %}
+      <div class="user-bubble">👤 {{ user_prompt }}</div>
+      {% endif %}
+      <div class="bot-bubble">
+        <div class="bot-badge">🧠</div>
+        <div id="answerBox">{{ (answer_html or "Hi! This is <b>QueryMind AI</b>. Type any name, topic, or question — I'll auto-detect images and help you.") | safe }}</div>
       </div>
-      {% endfor %}
+
+      {% if web_images %}
+      <div class="img-grid">
+        {% for item in web_images %}
+        <div class="img-card">
+          <img src="{{ item.img_url }}" alt="{{ item.title }}" onerror="this.closest('.img-card').style.display='none'">
+          <div class="img-cap">{{ item.source }} • {{ item.title }}</div>
+          <div class="img-actions">
+            <button type="button" class="img-btn" onclick="openPreview('{{ item.img_url }}', '{{ item.title }}')">🔍 Preview</button>
+            <a class="img-btn" href="{{ item.img_url }}" download="querymind_image_{{ loop.index }}.jpg" target="_blank" rel="noopener">⬇️ Save</a>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
     </div>
-    {% endif %}
 
     <form class="composer-form" method="POST" action="/" enctype="multipart/form-data">
       <button type="button" class="plus-btn" onclick="toggleFilePanel()" title="Upload file">+</button>
@@ -916,6 +997,19 @@ UI_TPL = """<!DOCTYPE html>
     </div>
   </main>
 
+  <div id="previewModal" class="modal-backdrop" onclick="closePreview(event)">
+    <div class="modal-box" onclick="event.stopPropagation()">
+      <img id="modalImg" src="" alt="Preview">
+      <div class="modal-footer">
+        <span id="modalTitle" style="font-size:13px;font-weight:600;color:#0f172a;"></span>
+        <div style="display:flex;gap:8px;">
+          <a id="modalSave" class="img-btn" href="" download="querymind_preview.jpg" target="_blank" rel="noopener">⬇️ Save</a>
+          <button type="button" class="img-btn" onclick="document.getElementById('previewModal').classList.remove('open')">✕ Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script>
     function fillPrompt(txt) {
       const el = document.getElementById("promptInput");
@@ -924,6 +1018,21 @@ UI_TPL = """<!DOCTYPE html>
     function toggleFilePanel() {
       const p = document.getElementById("filePanel");
       if (p) p.classList.toggle("open");
+    }
+    function openPreview(url, title) {
+      const modal = document.getElementById("previewModal");
+      const img = document.getElementById("modalImg");
+      const cap = document.getElementById("modalTitle");
+      const save = document.getElementById("modalSave");
+      if (img) img.src = url;
+      if (cap) cap.innerText = title || "Image Preview";
+      if (save) save.href = url;
+      if (modal) modal.classList.add("open");
+    }
+    function closePreview(e) {
+      if (e.target.id === "previewModal") {
+        e.currentTarget.classList.remove("open");
+      }
     }
     function startVoiceInput() {
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
@@ -952,6 +1061,7 @@ UI_TPL = """<!DOCTYPE html>
 
 @app.route("/", methods=["GET", "POST"])
 def home():
+    user_prompt = ""
     answer = ""
     web_images: list[dict[str, str]] = []
 
@@ -963,6 +1073,7 @@ def home():
     if request.method == "POST":
         q = (request.form.get("prompt") or "").strip()
         uploaded = request.files.get("doc_file")
+        user_prompt = q or (uploaded.filename if uploaded and uploaded.filename else "")
 
         if q and not any(c.get("title") == q[:28] for c in session["recent_chats"]):
             session["recent_chats"].insert(0, {
@@ -1008,7 +1119,12 @@ def home():
                 )
                 answer = f"{ans}\n\n[Model: {model_used}]" if model_used else ans
 
-    return render_template_string(UI_TPL, answer=answer, web_images=web_images)
+    return render_template_string(
+        UI_TPL,
+        user_prompt=user_prompt,
+        answer_html=format_inline_markdown(answer),
+        web_images=web_images,
+    )
 
 
 @app.route("/delete_chat/<chat_id>", methods=["POST"])
