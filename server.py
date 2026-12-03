@@ -1,5 +1,6 @@
 import os
 import io
+import csv
 import uuid
 import random
 import base64
@@ -20,7 +21,7 @@ app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-server-secret-202
 app.config["MAX_CONTENT_LENGTH"] = 15 * 1024 * 1024  # 15 MB upload limit
 
 IST = timezone(timedelta(hours=5, minutes=30))
-ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".txt", ".png", ".jpg", ".jpeg", ".webp"}
+ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".csv", ".txt", ".png", ".jpg", ".jpeg", ".webp"}
 
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -83,6 +84,12 @@ def extract_document_text(file_storage: Any, ext: str, max_chars: int = 18000) -
     if ext == ".txt":
         txt = raw.decode("utf-8", errors="replace").strip()
         return txt[:max_chars], "TXT File"
+
+    if ext == ".csv":
+        decoded = raw.decode("utf-8", errors="replace")
+        rows = list(csv.reader(io.StringIO(decoded)))
+        preview = "\n".join([", ".join(r) for r in rows[:120]])
+        return preview[:max_chars], f"CSV ({len(rows)} rows)"
 
     if ext == ".pdf":
         reader = PdfReader(io.BytesIO(raw))
@@ -392,7 +399,12 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
     return items[:cap]
 
 
-def should_auto_detect_image(question: str) -> bool:
+def should_auto_detect_image(question: str, selected_tool: str = "") -> bool:
+    if selected_tool == "Find & Show Images":
+        return True
+    if selected_tool in ("Disease Prediction", "Code & Reasoning Helper"):
+        return False
+
     raw = (question or "").strip()
     if not raw:
         return False
@@ -767,6 +779,79 @@ UI_TPL = """<!DOCTYPE html>
     flex-shrink: 0;
   }
 
+  /* Plus Menu Card (Upload + Tool Selector) */
+  .plus-menu-card {
+    display: none;
+    border: 1px solid #cbd5e1;
+    border-radius: 16px;
+    background: #ffffff;
+    padding: 16px 18px;
+    margin-bottom: 14px;
+    box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+  }
+  .plus-menu-card.open {
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 20px;
+  }
+  .plus-sec-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: #0f172a;
+    margin-bottom: 6px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .plus-sec-sub {
+    font-size: 12px;
+    color: #64748b;
+    margin-bottom: 10px;
+  }
+  .upload-drop {
+    border: 1px dashed #cbd5e1;
+    border-radius: 12px;
+    background: #f8fafc;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .upload-btn-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    width: fit-content;
+    padding: 7px 14px;
+    border-radius: 9px;
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #0f172a;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .upload-btn-label:hover { background: #f1f5f9; }
+  .tool-radio-list {
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .tool-radio-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: #1e293b;
+    cursor: pointer;
+  }
+  .tool-radio-item input[type="radio"] {
+    accent-color: #e11d48;
+    width: 15px;
+    height: 15px;
+    cursor: pointer;
+  }
+
   .img-grid {
     display: grid;
     grid-template-columns: repeat(3, minmax(0, 1fr));
@@ -920,15 +1005,6 @@ UI_TPL = """<!DOCTYPE html>
     justify-content: center;
     flex-shrink: 0;
   }
-  .file-panel {
-    display: none;
-    margin-top: 10px;
-    padding: 12px;
-    border: 1px solid #e2e8f0;
-    border-radius: 12px;
-    background: #f8fafc;
-  }
-  .file-panel.open { display: block; }
 </style>
 </head>
 <body>
@@ -995,23 +1071,45 @@ UI_TPL = """<!DOCTYPE html>
       {% endif %}
     </div>
 
-    <form class="composer-form" method="POST" action="/" enctype="multipart/form-data">
-      <button type="button" class="plus-btn" onclick="toggleFilePanel()" title="Upload file">+</button>
-      <input
-        id="promptInput"
-        class="pill-input"
-        type="text"
-        name="prompt"
-        placeholder="Type any name, topic, or question (auto-detects browser images)..."
-        autocomplete="off"
-      >
-      <button type="button" class="mic-btn" onclick="startVoiceInput()" title="Voice input">🎙️</button>
-      <button type="submit" class="send-btn" title="Send">➤</button>
-    </form>
+    <form method="POST" action="/" enctype="multipart/form-data">
+      <div id="plusMenuCard" class="plus-menu-card">
+        <div>
+          <div class="plus-sec-title">📎 Upload Image or File</div>
+          <div class="plus-sec-sub">PNG, JPG, WEBP, PDF, CSV, or TXT</div>
+          <div class="upload-drop">
+            <label for="docFileInput" class="upload-btn-label">⬆️ Upload</label>
+            <span id="fileNameLabel" style="font-size:11px;color:#64748b;">15MB per file • PNG, JPG, WEBP, PDF, CSV, TXT</span>
+            <input id="docFileInput" type="file" name="doc_file" accept=".pdf,.docx,.pptx,.csv,.txt,.png,.jpg,.jpeg,.webp" style="display:none;" onchange="updateFileLabel(this)">
+          </div>
+        </div>
+        <div>
+          <div class="plus-sec-title">🛠️ Choose QueryMind AI Tool</div>
+          <div class="tool-radio-list">
+            {% set tools = ["Auto (Smart AI)", "Disease Prediction", "Deep Web & Image Search", "Find & Show Images", "Code & Reasoning Helper"] %}
+            {% for t in tools %}
+            <label class="tool-radio-item">
+              <input type="radio" name="selected_tool" value="{{ t }}" {% if selected_tool == t %}checked{% endif %}>
+              <span>{{ t }}</span>
+            </label>
+            {% endfor %}
+          </div>
+        </div>
+      </div>
 
-    <div id="filePanel" class="file-panel">
-      <input type="file" name="doc_file" accept=".pdf,.docx,.pptx,.txt,.png,.jpg,.jpeg,.webp">
-    </div>
+      <div class="composer-form">
+        <button type="button" class="plus-btn" onclick="togglePlusMenu()" title="Upload Image/PDF/CSV or choose QueryMind AI Tools">+</button>
+        <input
+          id="promptInput"
+          class="pill-input"
+          type="text"
+          name="prompt"
+          placeholder="Type any name, topic, or question (auto-detects browser images)..."
+          autocomplete="off"
+        >
+        <button type="button" class="mic-btn" onclick="startVoiceInput()" title="Voice input">🎙️</button>
+        <button type="submit" class="send-btn" title="Send">➤</button>
+      </div>
+    </form>
   </main>
 
   <div id="previewModal" class="modal-backdrop" onclick="closePreview(event)">
@@ -1032,9 +1130,15 @@ UI_TPL = """<!DOCTYPE html>
       const el = document.getElementById("promptInput");
       if (el) { el.value = txt; el.focus(); }
     }
-    function toggleFilePanel() {
-      const p = document.getElementById("filePanel");
+    function togglePlusMenu() {
+      const p = document.getElementById("plusMenuCard");
       if (p) p.classList.toggle("open");
+    }
+    function updateFileLabel(input) {
+      const lbl = document.getElementById("fileNameLabel");
+      if (lbl && input.files && input.files.length > 0) {
+        lbl.innerText = "Attached: " + input.files[0].name;
+      }
     }
     function openPreview(url, title) {
       const modal = document.getElementById("previewModal");
@@ -1081,6 +1185,7 @@ def home():
     user_prompt = ""
     answer = ""
     web_images: list[dict[str, str]] = []
+    selected_tool = session.get("selected_tool") or "Auto (Smart AI)"
 
     if "recent_chats" not in session or not isinstance(session["recent_chats"], list):
         session["recent_chats"] = [
@@ -1089,6 +1194,12 @@ def home():
 
     if request.method == "POST":
         q = (request.form.get("prompt") or "").strip()
+        chosen_tool = (request.form.get("selected_tool") or "").strip()
+        if chosen_tool:
+            selected_tool = chosen_tool
+            session["selected_tool"] = selected_tool
+            session.modified = True
+
         uploaded = request.files.get("doc_file")
         user_prompt = q or (uploaded.filename if uploaded and uploaded.filename else "")
 
@@ -1121,7 +1232,7 @@ def home():
                 else:
                     answer = "Could not extract text from the uploaded file."
         elif q:
-            if should_auto_detect_image(q):
+            if should_auto_detect_image(q, selected_tool=selected_tool):
                 web_images = search_sources_images(q, limit=3)
                 clean_q = _normalize_image_query(q)
                 answer = (
@@ -1130,10 +1241,18 @@ def home():
                     else f"No matching images found for **{clean_q}**."
                 )
             else:
-                ans, model_used = call_groq(
-                    f"You are QueryMind AI. Current IST time: {get_current_ist_str()}.",
-                    q,
-                )
+                sys_prompt = f"You are QueryMind AI. Current IST time: {get_current_ist_str()}."
+                if selected_tool == "Disease Prediction":
+                    sys_prompt += (
+                        " Act as QueryMind AI Health Assistant. List possible conditions in bullet points, "
+                        "general self-care precautions, and urgent red-flag symptoms. Note that this is informational only."
+                    )
+                elif selected_tool == "Code & Reasoning Helper":
+                    sys_prompt += " Act as a coding and reasoning assistant with clean structured explanations and code blocks."
+                elif selected_tool == "Deep Web & Image Search":
+                    sys_prompt += " Provide structured, thorough key facts and verified details."
+
+                ans, model_used = call_groq(sys_prompt, q)
                 answer = f"{ans}\n\n[Model: {model_used}]" if model_used else ans
 
     return render_template_string(
@@ -1141,6 +1260,7 @@ def home():
         user_prompt=user_prompt,
         answer_html=format_inline_markdown(answer),
         web_images=web_images,
+        selected_tool=selected_tool,
     )
 
 
