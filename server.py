@@ -1,11 +1,9 @@
 import os
 import io
 import uuid
-import html
 import base64
 import re
 import urllib.parse
-import urllib.request
 from datetime import datetime, timezone, timedelta
 from html.parser import HTMLParser
 from typing import Any
@@ -218,43 +216,6 @@ def _is_usable_image_url(url: str) -> bool:
     return True
 
 
-def _search_bing_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
-    items: list[dict[str, str]] = []
-    try:
-        resp = requests.get(
-            "https://www.bing.com/images/search",
-            params={"q": clean_q, "form": "HDRSC2", "first": "1", "adlt": "moderate"},
-            headers={
-                "User-Agent": BROWSER_UA,
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-IN,en;q=0.9",
-            },
-            timeout=8,
-        )
-        if resp.status_code == 200:
-            raw_html = html.unescape(resp.text)
-            murls = re.findall(r'"murl":"(https?://[^"]+)"', raw_html)
-            turls = re.findall(r'"turl":"(https?://[^"]+)"', raw_html)
-            seen: set[str] = set()
-            for idx, m_url in enumerate(murls):
-                chosen = m_url if _is_usable_image_url(m_url) else (
-                    turls[idx] if idx < len(turls) and _is_usable_image_url(turls[idx]) else ""
-                )
-                if chosen and chosen not in seen:
-                    seen.add(chosen)
-                    items.append({
-                        "source": "Bing Browser",
-                        "title": f"{clean_q.title()} #{len(items) + 1}"[:70],
-                        "img_url": chosen,
-                        "page_url": chosen,
-                    })
-                    if len(items) >= limit:
-                        return items[:limit]
-    except Exception:
-        pass
-    return items
-
-
 def _search_ddg_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
     try:
@@ -320,13 +281,55 @@ def _search_openverse_browser_images(clean_q: str, limit: int = 3) -> list[dict[
     return items[:limit]
 
 
+def _search_wikimedia_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    try:
+        wm = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": clean_q,
+                "gsrnamespace": "6",
+                "gsrlimit": "10",
+                "prop": "imageinfo",
+                "iiprop": "url",
+                "iiurlwidth": "800",
+                "format": "json",
+            },
+            headers={"User-Agent": "QueryMindAI/1.0"},
+            timeout=7,
+        )
+        if wm.status_code == 200:
+            pages = (wm.json().get("query") or {}).get("pages") or {}
+            for page in pages.values():
+                if not isinstance(page, dict):
+                    continue
+                ii_list = page.get("imageinfo") or []
+                if ii_list and isinstance(ii_list[0], dict):
+                    img_u = str(ii_list[0].get("thumburl") or ii_list[0].get("url") or "").strip()
+                    if _is_usable_image_url(img_u):
+                        title_clean = str(page.get("title") or "").replace("File:", "").strip()
+                        items.append({
+                            "source": "Wikimedia Commons",
+                            "title": (title_clean or f"{clean_q.title()} #{len(items) + 1}")[:70],
+                            "img_url": img_u,
+                            "page_url": str(ii_list[0].get("descriptionurl") or img_u),
+                        })
+                        if len(items) >= limit:
+                            break
+    except Exception:
+        pass
+    return items[:limit]
+
+
 def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
     cap = min(max(1, limit), 3)
     term = _normalize_image_query(query)
     items: list[dict[str, str]] = []
     existing_urls: set[str] = set()
 
-    for fetcher in (_search_bing_browser_images, _search_ddg_browser_images, _search_openverse_browser_images):
+    for fetcher in (_search_ddg_browser_images, _search_openverse_browser_images, _search_wikimedia_browser_images):
         if len(items) >= cap:
             break
         for it in fetcher(term, limit=cap - len(items)):
