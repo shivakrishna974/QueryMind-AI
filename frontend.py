@@ -4,6 +4,8 @@ import csv
 import json
 import uuid
 import base64
+import hashlib
+import re
 import urllib.parse
 import urllib.request
 from html.parser import HTMLParser
@@ -123,7 +125,15 @@ def build_chat_markdown(session_obj: dict) -> str:
 @st.cache_data(ttl=600, show_spinner=False)
 def fetch_image_bytes(url: str) -> bytes | None:
     try:
-        req = urllib.request.Request(url, headers={"User-Agent": "QueryMindAI/1.0"})
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": (
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+                    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/126.0.0.0 Safari/537.36"
+                )
+            },
+        )
         with urllib.request.urlopen(req, timeout=6) as resp:
             data = resp.read()
             return data if data else None
@@ -144,37 +154,6 @@ def text_to_speech_bytes(text: str) -> bytes | None:
     return buf.read()
 
 
-def get_latest_session_image(session_obj: dict) -> tuple[str, bytes, str] | None:
-    """Retrieve the last uploaded image in the current chat session for continuous editing"""
-    for m in reversed(session_obj.get("messages", [])):
-        if m.get("uploaded_image_b64"):
-            try:
-                raw = base64.b64decode(m["uploaded_image_b64"])
-                fname = m.get("uploaded_image_name", "photo.png")
-                mime = m.get("uploaded_image_mime", "image/png")
-                return (fname, raw, mime)
-            except Exception:
-                pass
-    return None
-
-
-def is_image_edit_intent(text: str) -> bool:
-    q = text.strip().lower()
-    keywords = [
-        "background", "bg ", "bg?", "remove bg", "marchu", "marchandi",
-        "transparent", "birthday", "bday", "wish", "gradient", "studio", "change bg",
-        "white", "black", "blue", "red", "green", "yellow", "pink",
-        "purple", "orange", "grey", "gray", "passport", "colourful", "colorful",
-        "regenerate", "photo", "image", "name", "peru"
-    ]
-    if any(k in q for k in keywords):
-        return True
-    words = q.split()
-    if 1 <= len(words) <= 2 and "?" not in q:
-        return True
-    return False
-
-
 def _clean_image_query(q: str) -> str:
     text = (q or "").strip()
     prefixes = [
@@ -187,7 +166,33 @@ def _clean_image_query(q: str) -> str:
     for p in prefixes:
         if text.startswith(p):
             text = text[len(p):].strip()
-    return text or "good morning sunrise nature"
+    cleaned = re.sub(
+        r"\b(image|images|photo|photos|picture|pictures|wallpaper|wallpapers|pic|pics|eimages|show|me|please|find|search)\b",
+        " ",
+        text.lower(),
+    )
+    compact = re.sub(r"\s+", " ", cleaned).strip()
+    return compact or "good evening sunset"
+
+
+def _has_image_ext(url: str) -> bool:
+    try:
+        path = urllib.parse.urlparse(url).path.lower()
+        return path.endswith((".jpg", ".jpeg", ".png", ".webp"))
+    except Exception:
+        return False
+
+
+def _fallback_seed_images(clean_query: str, exclude_urls: set[str], limit: int = 3) -> list[str]:
+    slug = urllib.parse.quote(clean_query.replace(" ", "-"))
+    candidates = [
+        f"https://picsum.photos/seed/{slug}-1/800/520",
+        f"https://picsum.photos/seed/{slug}-2/800/520",
+        f"https://picsum.photos/seed/{slug}-3/800/520",
+        f"https://picsum.photos/seed/{slug}-4/800/520",
+    ]
+    chosen = [u for u in candidates if u not in exclude_urls]
+    return (chosen or candidates)[:limit]
 
 
 class _DDGLinkParser(HTMLParser):
@@ -207,6 +212,7 @@ class _DDGLinkParser(HTMLParser):
 
 
 def search_web_images(query: str, exclude_urls: list[str] | None = None, limit: int = 3) -> list[str]:
+    clean_q = _clean_image_query(query)
     excluded = set(exclude_urls or [])
     found: list[str] = []
 
@@ -217,7 +223,7 @@ def search_web_images(query: str, exclude_urls: list[str] | None = None, limit: 
             params={
                 "action": "query",
                 "generator": "search",
-                "gsrsearch": query,
+                "gsrsearch": clean_q,
                 "gsrnamespace": "6",
                 "gsrlimit": "10",
                 "prop": "imageinfo",
@@ -236,11 +242,10 @@ def search_web_images(query: str, exclude_urls: list[str] | None = None, limit: 
                 ii_list = page.get("imageinfo") or []
                 if ii_list and isinstance(ii_list[0], dict):
                     img_u = str(ii_list[0].get("thumburl") or ii_list[0].get("url") or "").strip()
-                    if img_u and img_u not in excluded and img_u not in found:
-                        if img_u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
-                            found.append(img_u)
-                            if len(found) >= limit:
-                                return found[:limit]
+                    if img_u and img_u not in excluded and img_u not in found and _has_image_ext(img_u):
+                        found.append(img_u)
+                        if len(found) >= limit:
+                            return found[:limit]
     except Exception:
         pass
 
@@ -249,7 +254,7 @@ def search_web_images(query: str, exclude_urls: list[str] | None = None, limit: 
         try:
             r = requests.post(
                 "https://html.duckduckgo.com/html/",
-                data={"q": f"{query} filetype:jpg OR filetype:png", "kl": "in-en"},
+                data={"q": f"{clean_q} filetype:jpg OR filetype:png", "kl": "in-en"},
                 headers={"User-Agent": "Mozilla/5.0"},
                 timeout=7,
             )
@@ -257,12 +262,18 @@ def search_web_images(query: str, exclude_urls: list[str] | None = None, limit: 
                 parser = _DDGLinkParser()
                 parser.feed(r.text)
                 for u in parser.links:
-                    if u not in excluded and u not in found and u.lower().endswith((".jpg", ".jpeg", ".png", ".webp")):
+                    if u not in excluded and u not in found and _has_image_ext(u):
                         found.append(u)
                         if len(found) >= limit:
                             break
         except Exception:
             pass
+
+    # 3. Reliable fallback images so UI stays populated
+    if len(found) < limit:
+        for fb_url in _fallback_seed_images(clean_q, excluded | set(found), limit=limit - len(found)):
+            if fb_url not in found:
+                found.append(fb_url)
 
     return found[:limit]
 
@@ -334,13 +345,13 @@ def analyze_image_with_groq(img_bytes: bytes, mime_type: str, question: str) -> 
     return call_groq_chat(payload, model="meta-llama/llama-4-scout-17b-16e-instruct", temperature=0.4)
 
 
-def run_local_chat(question: str, history: list[dict], forced_image_mode: bool = False) -> dict:
+def run_local_chat(question: str, history: list[dict], forced_image_mode: bool = False, web_search_mode: bool = False) -> dict:
     q_low = question.lower()
     is_disease = question.startswith("[Disease Prediction]") or any(
         w in q_low for w in ["disease", "symptom", "fever", "cough", "headache", "pain", "infection"]
     )
     is_img = forced_image_mode or question.startswith("[Search the web with images]") or any(
-        w in q_low for w in ["image", "images", "photo", "photos", "picture", "wallpaper", "show pic"]
+        w in q_low for w in ["image", "images", "eimages", "photo", "photos", "picture", "wallpaper", "show pic"]
     )
 
     if is_img:
@@ -367,6 +378,9 @@ def run_local_chat(question: str, history: list[dict], forced_image_mode: bool =
         "You are QueryMind AI, a helpful, clear AI assistant. "
         "Format responses cleanly using Markdown and code blocks where helpful."
     )
+    if web_search_mode:
+        sys_msg += " Provide structured key facts, verified details, and note when live external verification is needed."
+
     msgs = [{"role": "system", "content": sys_msg}]
     for h in history[-6:]:
         if h.get("role") in ("user", "assistant") and h.get("content"):
@@ -458,7 +472,6 @@ st.markdown("""
         font-weight: 500;
     }
 
-    /* Gemini-Inspired Clean Sidebar & New Chat Styling */
     section[data-testid="stSidebar"] .block-container {
         padding-top: 1.2rem !important;
         padding-left: 0.9rem !important;
@@ -590,21 +603,12 @@ st.markdown("""
         text-overflow: ellipsis;
     }
 
-    .compact-edit-actions .stButton > button,
-    .compact-edit-actions .stDownloadButton > button {
-        font-size: 0.8rem !important;
-        padding: 0.28rem 0.65rem !important;
-        min-height: 32px !important;
-        height: 32px !important;
-        border-radius: 9px !important;
-    }
     [data-testid="stImage"] img {
         max-height: 260px;
         object-fit: contain;
         border-radius: 10px;
     }
-    div[data-testid="stDialog"] [data-testid="stImage"] img,
-    .full-preview-box [data-testid="stImage"] img {
+    div[data-testid="stDialog"] [data-testid="stImage"] img {
         max-height: 78vh !important;
         width: 100% !important;
         object-fit: contain !important;
@@ -755,8 +759,6 @@ if "show_plus_menu" not in st.session_state:
     st.session_state.show_plus_menu = False
 if "selected_mode" not in st.session_state:
     st.session_state.selected_mode = "✨ Auto (Smart AI)"
-if "cleared_photo_sessions" not in st.session_state:
-    st.session_state.cleared_photo_sessions = set()
 
 sid_now = st.session_state.current_session_id
 current_session = st.session_state.sessions[sid_now]
@@ -768,7 +770,7 @@ def show_login_dialog(current_profile: dict):
         name_val = st.text_input(
             "Your Name",
             value=current_profile.get("name", ""),
-            placeholder="Enter your name (e.g., Karthik)",
+            placeholder="Enter your name (e.g., Paidi Sivakrishna)",
         )
         email_val = st.text_input(
             "Email (optional)",
@@ -909,14 +911,19 @@ def render_web_images(images: list, msg_idx: int, user_query: str):
                     try:
                         if img_bytes:
                             st.image(img_bytes, width=200)
-                            st.download_button(
-                                "⬇️ Download",
-                                data=img_bytes,
-                                file_name=f"querymind_img_{idx + 1}.jpg",
-                                mime="image/jpeg",
-                                key=f"dl_web_{msg_idx}_{idx}",
-                                use_container_width=True,
-                            )
+                            v_col, d_col = st.columns(2)
+                            with v_col:
+                                if st.button("🔍 View", key=f"view_web_{msg_idx}_{idx}", use_container_width=True):
+                                    show_full_image_dialog(img_bytes)
+                            with d_col:
+                                st.download_button(
+                                    "⬇️ Save",
+                                    data=img_bytes,
+                                    file_name=f"querymind_img_{idx + 1}.jpg",
+                                    mime="image/jpeg",
+                                    key=f"dl_web_{msg_idx}_{idx}",
+                                    use_container_width=True,
+                                )
                         else:
                             st.image(url, width=200)
                     except Exception:
@@ -958,7 +965,12 @@ for m_idx, msg in enumerate(current_session["messages"]):
                     except Exception as e:
                         st.error(f"Voice error: {e}")
             if f"audio_player_{m_idx}" in st.session_state:
-                st.audio(st.session_state[f"audio_player_{m_idx}"], format="audio/mp3", autoplay=True)
+                st.audio(
+                    st.session_state[f"audio_player_{m_idx}"],
+                    format="audio/mp3",
+                    autoplay=True,
+                    key=f"tts_audio_{m_idx}",
+                )
 
 uploaded_file = None
 if st.session_state.show_plus_menu:
@@ -1031,7 +1043,7 @@ with btn_col:
 voice_prompt = None
 if audio_val is not None:
     audio_bytes = audio_val.getvalue()
-    audio_hash = hash(audio_bytes)
+    audio_hash = hashlib.md5(audio_bytes).hexdigest()
     if audio_hash != st.session_state.last_audio_hash:
         st.session_state.last_audio_hash = audio_hash
         with st.spinner("🎙️ Listening..."):
@@ -1088,11 +1100,17 @@ if prompt:
                 ]
                 mode_prefix = ""
                 forced_img = False
+                is_web_mode = selected_mode == "🌐 Deep Web & Image Search"
                 if prompt.startswith("[Disease Prediction]") or selected_mode == "🩺 Disease Prediction":
                     mode_prefix = "[Disease Prediction] "
                 elif selected_mode == "🎨 Find & Show Images":
                     forced_img = True
-                result = run_local_chat(mode_prefix + clean_display, history_payload, forced_image_mode=forced_img)
+                result = run_local_chat(
+                    mode_prefix + clean_display,
+                    history_payload,
+                    forced_image_mode=forced_img,
+                    web_search_mode=is_web_mode,
+                )
 
             current_session["messages"].append({
                 "role": "assistant",
