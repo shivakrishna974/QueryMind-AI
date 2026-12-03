@@ -1,6 +1,7 @@
 import os
 import io
 import uuid
+import random
 import base64
 import re
 import urllib.parse
@@ -198,13 +199,15 @@ def search_web(query: str, max_results: int = 4) -> list[dict[str, str]]:
 
 def _normalize_image_query(raw_query: str) -> str:
     stripped = re.sub(
-        r"\b(image|images|eimages|photo|photos|picture|pictures|wallpaper|wallpapers|pic|pics|show|me|please|find|search|for)\b",
+        r"\b(image|images|eimages|photo|photos|picture|pictures|wallpaper|wallpapers|pic|pics|show|me|please|find|search|for|more|another|next|different|new|some|with|in|of)\b",
         " ",
         raw_query,
         flags=re.IGNORECASE,
     )
     compact = re.sub(r"\s+", " ", stripped).strip()
-    return compact or raw_query.strip() or "nature sunrise"
+    if compact.lower() == "good evening":
+        return "good evening sunset sky"
+    return compact or raw_query.strip() or "sunset sky"
 
 
 def _is_usable_image_url(url: str) -> bool:
@@ -214,6 +217,50 @@ def _is_usable_image_url(url: str) -> bool:
     if any(bad in low for bad in ["placeholder", "blank.gif", "1x1", "pixel", "sprite", "data:image"]):
         return False
     return True
+
+
+def _search_wikimedia_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    offset_val = random.choice([0, 5, 10])
+    try:
+        wm = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query",
+                "generator": "search",
+                "gsrsearch": clean_q,
+                "gsrnamespace": "6",
+                "gsrlimit": "10",
+                "gsroffset": str(offset_val),
+                "prop": "imageinfo",
+                "iiprop": "url",
+                "iiurlwidth": "800",
+                "format": "json",
+            },
+            headers={"User-Agent": "QueryMindAI/1.0"},
+            timeout=7,
+        )
+        if wm.status_code == 200:
+            pages = (wm.json().get("query") or {}).get("pages") or {}
+            for page in pages.values():
+                if not isinstance(page, dict):
+                    continue
+                ii_list = page.get("imageinfo") or []
+                if ii_list and isinstance(ii_list[0], dict):
+                    img_u = str(ii_list[0].get("thumburl") or ii_list[0].get("url") or "").strip()
+                    if _is_usable_image_url(img_u):
+                        title_clean = str(page.get("title") or "").replace("File:", "").strip()
+                        items.append({
+                            "source": "Wikimedia Commons",
+                            "title": (title_clean or f"{clean_q.title()} #{len(items) + 1}")[:70],
+                            "img_url": img_u,
+                            "page_url": str(ii_list[0].get("descriptionurl") or img_u),
+                        })
+                        if len(items) >= limit:
+                            break
+    except Exception:
+        pass
+    return items[:limit]
 
 
 def _search_ddg_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
@@ -250,74 +297,48 @@ def _search_ddg_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, s
                         break
     except Exception:
         pass
-    return items
+    return items[:limit]
 
 
 def _search_openverse_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
+    page_num = random.randint(1, 3)
     try:
         ov = requests.get(
             "https://api.openverse.org/v1/images/",
-            params={"q": clean_q, "page_size": "8"},
-            headers={"User-Agent": "QueryMindAI/1.0"},
-            timeout=7,
-        )
-        if ov.status_code == 200:
-            for o_item in (ov.json() or {}).get("results") or []:
-                if not isinstance(o_item, dict):
-                    continue
-                img_u = str(o_item.get("url") or o_item.get("thumbnail") or "").strip()
-                if _is_usable_image_url(img_u):
-                    items.append({
-                        "source": "Openverse Web",
-                        "title": str(o_item.get("title") or f"{clean_q.title()} #{len(items) + 1}")[:70],
-                        "img_url": img_u,
-                        "page_url": str(o_item.get("foreign_landing_url") or img_u),
-                    })
-                    if len(items) >= limit:
-                        break
-    except Exception:
-        pass
-    return items[:limit]
-
-
-def _search_wikimedia_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
-    items: list[dict[str, str]] = []
-    try:
-        wm = requests.get(
-            "https://commons.wikimedia.org/w/api.php",
             params={
-                "action": "query",
-                "generator": "search",
-                "gsrsearch": clean_q,
-                "gsrnamespace": "6",
-                "gsrlimit": "10",
-                "prop": "imageinfo",
-                "iiprop": "url",
-                "iiurlwidth": "800",
-                "format": "json",
+                "q": clean_q,
+                "page": str(page_num),
+                "page_size": "12",
+                "mature": "false",
             },
             headers={"User-Agent": "QueryMindAI/1.0"},
             timeout=7,
         )
-        if wm.status_code == 200:
-            pages = (wm.json().get("query") or {}).get("pages") or {}
-            for page in pages.values():
-                if not isinstance(page, dict):
+        if ov.status_code == 200:
+            results = (ov.json() or {}).get("results") or []
+            q_words = [w.lower() for w in clean_q.split() if len(w) > 2]
+            scored = []
+            for o_item in results:
+                if not isinstance(o_item, dict):
                     continue
-                ii_list = page.get("imageinfo") or []
-                if ii_list and isinstance(ii_list[0], dict):
-                    img_u = str(ii_list[0].get("thumburl") or ii_list[0].get("url") or "").strip()
-                    if _is_usable_image_url(img_u):
-                        title_clean = str(page.get("title") or "").replace("File:", "").strip()
-                        items.append({
-                            "source": "Wikimedia Commons",
-                            "title": (title_clean or f"{clean_q.title()} #{len(items) + 1}")[:70],
-                            "img_url": img_u,
-                            "page_url": str(ii_list[0].get("descriptionurl") or img_u),
-                        })
-                        if len(items) >= limit:
-                            break
+                img_u = str(o_item.get("url") or o_item.get("thumbnail") or "").strip()
+                title_s = str(o_item.get("title") or "").strip()
+                if not _is_usable_image_url(img_u):
+                    continue
+                haystack = (title_s + " " + img_u).lower()
+                score = sum(1 for kw in q_words if kw in haystack)
+                scored.append((score, img_u, title_s, str(o_item.get("foreign_landing_url") or img_u)))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            for sc, img_u, title_s, page_u in scored:
+                items.append({
+                    "source": "Openverse Web",
+                    "title": (title_s or f"{clean_q.title()} #{len(items) + 1}")[:70],
+                    "img_url": img_u,
+                    "page_url": page_u,
+                })
+                if len(items) >= limit:
+                    break
     except Exception:
         pass
     return items[:limit]
@@ -329,7 +350,7 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
     existing_urls: set[str] = set()
 
-    for fetcher in (_search_ddg_browser_images, _search_openverse_browser_images, _search_wikimedia_browser_images):
+    for fetcher in (_search_wikimedia_browser_images, _search_ddg_browser_images, _search_openverse_browser_images):
         if len(items) >= cap:
             break
         for it in fetcher(term, limit=cap - len(items)):
