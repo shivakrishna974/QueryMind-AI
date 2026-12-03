@@ -283,14 +283,12 @@ def search_web_images(query: str, exclude_urls: list[str] | None = None, limit: 
     excluded = set(exclude_urls or [])
     found: list[str] = []
 
-    # 1. Bing Browser Image Search
     for u in _search_bing_browser_images(clean_q, excluded, limit=limit):
         if u not in found:
             found.append(u)
             if len(found) >= limit:
                 return found[:limit]
 
-    # 2. DuckDuckGo Browser Image Search
     if len(found) < limit:
         for u in _search_ddg_browser_images(clean_q, excluded | set(found), limit=limit - len(found)):
             if u not in found:
@@ -298,7 +296,6 @@ def search_web_images(query: str, exclude_urls: list[str] | None = None, limit: 
                 if len(found) >= limit:
                     return found[:limit]
 
-    # 3. Openverse API fallback
     if len(found) < limit:
         try:
             ov = requests.get(
@@ -632,16 +629,50 @@ st.markdown("""
         background-color: #f8fafc !important;
         padding: 4px 18px !important;
     }
+
+    /* Borderless Mic Styling */
+    [data-testid="stAudioInput"],
+    [data-testid="stAudioInput"] > div,
+    [data-testid="stAudioInput"] > div > div,
+    [data-testid="stAudioInput"] button {
+        border: none !important;
+        outline: none !important;
+        box-shadow: none !important;
+        background: transparent !important;
+        background-color: transparent !important;
+    }
     [data-testid="stAudioInput"] {
         width: 38px !important;
         min-width: 38px !important;
         max-width: 38px !important;
         overflow: hidden !important;
     }
+    [data-testid="stAudioInput"] > div {
+        padding: 0 !important;
+        width: 38px !important;
+        min-height: 38px !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+    }
+    [data-testid="stAudioInput"] button {
+        width: 36px !important;
+        height: 36px !important;
+        padding: 0 !important;
+        color: #475569 !important;
+        display: flex !important;
+        align-items: center !important;
+        justify-content: center !important;
+    }
+    [data-testid="stAudioInput"] button:hover {
+        color: #1a73e8 !important;
+        transform: scale(1.12);
+    }
     [data-testid="stAudioInput"] canvas,
     [data-testid="stAudioInput"] [data-testid="stAudioInputWaveformTimeCode"] {
         display: none !important;
     }
+
     button[kind="primary"] {
         border-radius: 50% !important;
         width: 40px !important;
