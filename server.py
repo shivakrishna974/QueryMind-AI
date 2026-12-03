@@ -531,62 +531,6 @@ def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: st
         f"Uploaded image ({ext}) with instruction: {user_prompt}",
     )
 
-def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: str) -> tuple[str, str]:
-    groq_key = get_groq_api_key()
-    if not groq_key:
-        return "⚠️ `GROQ_API_KEY` set చేయలేదు.", ""
-
-    mime = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/webp" if ext == ".webp" else "image/png")
-    b64_img = base64.b64encode(img_bytes).decode("utf-8")
-    data_url = f"data:{mime};base64,{b64_img}"
-
-    headers = {
-        "Authorization": f"Bearer {groq_key}",
-        "Content-Type": "application/json",
-    }
-    vision_models = [
-        "meta-llama/llama-4-scout-17b-16e-instruct",
-        "meta-llama/llama-4-maverick-17b-128e-instruct",
-    ]
-    for m in vision_models:
-        try:
-            r = requests.post(
-                "https://api.groq.com/openai/v1/chat/completions",
-                headers=headers,
-                json={
-                    "model": m,
-                    "messages": [
-                        {
-                            "role": "system",
-                            "content": "You are QueryMind AI. Analyze the uploaded image clearly and provide concise bullet points.",
-                        },
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": user_prompt},
-                                {"type": "image_url", "image_url": {"url": data_url}},
-                            ],
-                        },
-                    ],
-                    "temperature": 0.4,
-                },
-                timeout=20,
-            )
-            if r.status_code == 200:
-                choices = r.json().get("choices") or []
-                if choices and isinstance(choices[0], dict):
-                    msg = choices[0].get("message") or {}
-                    reply = str(msg.get("content") or "").strip()
-                    if reply:
-                        return reply, m
-        except requests.RequestException:
-            pass
-
-    return call_groq(
-        "You are QueryMind AI. Explain what details the user can ask about their uploaded image.",
-        f"Uploaded image ({ext}) with instruction: {user_prompt}",
-    )
-
 
 @app.route("/api/images", methods=["GET"])
 def api_images():
@@ -836,7 +780,6 @@ UI_TPL = """<!DOCTYPE html>
     flex-shrink: 0;
   }
 
-  /* Plus Menu Card (Upload + Tool Selector) */
   .plus-menu-card {
     display: none;
     border: 1px solid #cbd5e1;
@@ -1019,6 +962,7 @@ UI_TPL = """<!DOCTYPE html>
   .plus-btn:hover { background: #e2e8f0; }
   .pill-input {
     flex: 1;
+    min-width: 0;
     height: 44px;
     padding: 0 18px;
     border-radius: 30px;
@@ -1061,6 +1005,48 @@ UI_TPL = """<!DOCTYPE html>
     align-items: center;
     justify-content: center;
     flex-shrink: 0;
+  }
+
+  @media (max-width: 768px) {
+    body {
+      flex-direction: column;
+    }
+    .sidebar {
+      width: 100%;
+      min-width: 100%;
+      min-height: auto;
+      border-right: none;
+      border-bottom: 1px solid #e2e8f0;
+      padding: 14px;
+    }
+    .main {
+      width: 100%;
+      max-width: 100%;
+      padding: 16px 12px 36px 12px;
+    }
+    .hero-box {
+      padding: 16px 18px;
+      border-radius: 18px;
+      margin-bottom: 14px;
+    }
+    .hero-title {
+      font-size: 22px;
+    }
+    .hero-sub {
+      font-size: 12px;
+      line-height: 1.4;
+    }
+    .plus-menu-card.open {
+      grid-template-columns: 1fr;
+      gap: 14px;
+    }
+    .img-grid {
+      grid-template-columns: 1fr;
+    }
+    .pill-input {
+      padding: 0 12px;
+      font-size: 13px;
+    }
   }
 </style>
 </head>
