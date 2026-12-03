@@ -339,10 +339,33 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
     return items[:cap]
 
 
+def should_auto_detect_image(question: str) -> bool:
+    raw = (question or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    explicit_img_words = [
+        "image", "images", "eimages", "photo", "photos", "picture",
+        "pictures", "wallpaper", "wallpapers", "pic", "pics", "show pic"
+    ]
+    if any(re.search(rf"\b{re.escape(w)}\b", low) for w in explicit_img_words):
+        return True
+    non_img_hints = [
+        "?", "what", "why", "how", "when", "where", "who", "explain", "define",
+        "code", "python", "java", "javascript", "html", "css", "sql", "error",
+        "fever", "cough", "pain", "symptom", "disease", "headache", "infection",
+        "translate", "summarize", "summary", "write", "create", "build"
+    ]
+    if any(h in low for h in non_img_hints):
+        return False
+    words = [w for w in re.split(r"\s+", raw) if w]
+    return 1 <= len(words) <= 4 and all(re.match(r"^[A-Za-z0-9._-]+$", w) for w in words)
+
+
 def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
     groq_key = get_groq_api_key()
     if not groq_key:
-        return "GROQ_API_KEY set cheyyaledu.", ""
+        return "⚠️ `GROQ_API_KEY` set చేయలేదు. Render Environment Variables లో `GROQ_API_KEY` add చేయండి.", ""
 
     headers = {
         "Authorization": f"Bearer {groq_key}",
@@ -389,7 +412,7 @@ def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
 def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: str) -> tuple[str, str]:
     groq_key = get_groq_api_key()
     if not groq_key:
-        return "GROQ_API_KEY set cheyyaledu.", ""
+        return "⚠️ `GROQ_API_KEY` set చేయలేదు.", ""
 
     mime = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/webp" if ext == ".webp" else "image/png")
     b64_img = base64.b64encode(img_bytes).decode("utf-8")
@@ -443,19 +466,6 @@ def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: st
     )
 
 
-def _trim_session_messages(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
-    trimmed: list[dict[str, Any]] = []
-    for item in msgs[-4:]:
-        clean_item: dict[str, Any] = {
-            "role": str(item.get("role", "user")),
-            "text": str(item.get("text", ""))[:600],
-        }
-        if item.get("web_images"):
-            clean_item["web_images"] = list(item["web_images"])[:3]
-        trimmed.append(clean_item)
-    return trimmed
-
-
 @app.route("/api/images", methods=["GET"])
 def api_images():
     q = (request.args.get("q") or "").strip()
@@ -463,7 +473,8 @@ def api_images():
     if not q:
         return jsonify({"error": "Missing query parameter 'q'"}), 400
     imgs = search_sources_images(q, limit=limit)
-    return jsonify({"query": _normalize_image_query(q), "images": imgs})
+    urls = [x["img_url"] for x in imgs if x.get("img_url")]
+    return jsonify({"query": _normalize_image_query(q), "images": imgs, "urls": urls})
 
 
 @app.route("/api/image", methods=["POST"])
@@ -491,7 +502,7 @@ def api_chat():
     return jsonify({"answer": ans, "model": model_used})
 
 
-TPL = """<!DOCTYPE html>
+UI_TPL = """<!DOCTYPE html>
 <html lang="en">
 <head>
 <meta charset="UTF-8">
@@ -499,42 +510,387 @@ TPL = """<!DOCTYPE html>
 <title>QueryMind AI</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
-  body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8fafc; color: #0f172a; padding: 24px; }
-  .box { max-width: 780px; margin: 0 auto; background: #fff; border: 1px solid #e2e8f0; border-radius: 16px; padding: 24px; }
-  h1 { font-size: 22px; margin-bottom: 8px; }
-  p { color: #475569; font-size: 14px; margin-bottom: 16px; }
-  form { display: flex; gap: 10px; margin-bottom: 20px; }
-  input { flex: 1; padding: 10px 14px; border: 1px solid #cbd5e1; border-radius: 10px; font-size: 14px; }
-  button { padding: 10px 18px; border: none; border-radius: 10px; background: #2563eb; color: #fff; font-weight: 600; cursor: pointer; }
-  .msg { background: #f1f5f9; padding: 14px; border-radius: 12px; margin-bottom: 16px; white-space: pre-wrap; }
-  .grid { display: grid; grid-template-columns: repeat(auto-fill, minmax(210px, 1fr)); gap: 12px; }
-  .card { border: 1px solid #e2e8f0; border-radius: 12px; padding: 8px; background: #fff; }
-  .card img { width: 100%; height: 140px; object-fit: cover; border-radius: 8px; }
-  .badge { font-size: 11px; color: #1d4ed8; font-weight: 600; margin-top: 6px; display: block; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #ffffff;
+    color: #0f172a;
+    min-height: 100vh;
+    display: flex;
+  }
+  /* Left Sidebar */
+  .sidebar {
+    width: 265px;
+    min-width: 265px;
+    background: #f8fafc;
+    border-right: 1px solid #e2e8f0;
+    padding: 18px 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 100vh;
+  }
+  .brand {
+    font-size: 20px;
+    font-weight: 700;
+    color: #0f172a;
+    margin-bottom: 14px;
+    padding-left: 6px;
+  }
+  .new-chat-btn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: 999px;
+    color: #1e293b;
+    font-weight: 600;
+    font-size: 14px;
+    text-decoration: none;
+    margin-bottom: 14px;
+  }
+  .new-chat-btn:hover { background: #eef2f6; }
+  .recent-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: #64748b;
+    padding: 4px 10px 8px 10px;
+  }
+  .recent-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px;
+    border-radius: 999px;
+    font-size: 13px;
+    color: #1e293b;
+    margin-bottom: 6px;
+    cursor: pointer;
+    border: none;
+    width: 100%;
+    text-align: left;
+    background: transparent;
+  }
+  .recent-item.active {
+    background: #e8eefc;
+    font-weight: 600;
+  }
+  .recent-item:hover { background: #eef2f6; }
+  .export-btn {
+    margin-top: 14px;
+    width: 100%;
+    padding: 9px 12px;
+    border-radius: 10px;
+    border: 1px solid #e2e8f0;
+    background: #ffffff;
+    color: #0f172a;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .export-btn:hover { background: #f1f5f9; }
+  .profile-card {
+    margin-top: 14px;
+    padding: 10px;
+    border-radius: 14px;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .profile-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .avatar-circle {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #2563eb, #4f46e5);
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .profile-name { font-size: 13px; font-weight: 600; color: #0f172a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .profile-sub { font-size: 11px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  /* Main Content */
+  .main {
+    flex: 1;
+    max-width: 920px;
+    margin: 0 auto;
+    padding: 36px 28px 60px 28px;
+  }
+  .hero-box {
+    background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+    padding: 24px 32px;
+    border-radius: 24px;
+    color: #ffffff;
+    border: 1.5px solid #3b82f6;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.22);
+    margin-bottom: 24px;
+  }
+  .hero-title {
+    font-size: 30px;
+    font-weight: 700;
+    background: linear-gradient(90deg, #38bdf8, #818cf8);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    margin-bottom: 6px;
+  }
+  .hero-sub {
+    color: #94a3b8;
+    font-size: 14px;
+  }
+  .divider {
+    height: 1px;
+    background: #e2e8f0;
+    margin: 18px 0 24px 0;
+  }
+  .greet-row {
+    display: flex;
+    align-items: center;
+    gap: 12px;
+    padding: 14px 4px;
+    margin-bottom: 18px;
+    font-size: 15px;
+    color: #1e293b;
+  }
+  .bot-badge {
+    width: 30px;
+    height: 30px;
+    border-radius: 10px;
+    background: #fce7f3;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 16px;
+    flex-shrink: 0;
+  }
+  .msg-box {
+    background: #f8fafc;
+    border: 1px solid #e2e8f0;
+    border-radius: 14px;
+    padding: 14px 16px;
+    margin-bottom: 18px;
+    white-space: pre-wrap;
+    font-size: 14px;
+    line-height: 1.5;
+  }
+  .img-grid {
+    display: grid;
+    grid-template-columns: repeat(3, 1fr);
+    gap: 14px;
+    margin-bottom: 20px;
+  }
+  .img-card {
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    padding: 8px;
+    background: #ffffff;
+  }
+  .img-card img {
+    width: 100%;
+    height: 170px;
+    object-fit: cover;
+    border-radius: 8px;
+    display: block;
+  }
+  .img-cap {
+    font-size: 11px;
+    color: #475569;
+    margin-top: 6px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+
+  /* Bottom Input Bar */
+  .composer-form {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 12px;
+  }
+  .plus-btn {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    color: #1e293b;
+    font-size: 20px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .plus-btn:hover { background: #e2e8f0; }
+  .pill-input {
+    flex: 1;
+    height: 44px;
+    padding: 0 18px;
+    border-radius: 30px;
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    font-size: 14px;
+    color: #0f172a;
+    outline: none;
+  }
+  .pill-input:focus {
+    background: #ffffff;
+    border-color: #3b82f6;
+  }
+  .mic-btn {
+    width: 38px;
+    height: 38px;
+    border: none;
+    outline: none;
+    box-shadow: none;
+    background: transparent;
+    color: #475569;
+    font-size: 18px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .mic-btn:hover { color: #1a73e8; }
+  .send-btn {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    border: none;
+    background: linear-gradient(135deg, #1a73e8, #4285f4);
+    color: #ffffff;
+    font-size: 15px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .file-panel {
+    display: none;
+    margin-top: 10px;
+    padding: 12px;
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    background: #f8fafc;
+  }
+  .file-panel.open { display: block; }
 </style>
 </head>
 <body>
-<div class="box">
-  <h1>QueryMind AI</h1>
-  <p>Ask anything or search browser images.</p>
-  <form method="POST" action="/">
-    <input type="text" name="prompt" placeholder="Type here..." autofocus>
-    <button type="submit">Send</button>
-  </form>
-  {% if answer %}
-  <div class="msg">{{ answer }}</div>
-  {% endif %}
-  {% if web_images %}
-  <div class="grid">
-    {% for item in web_images %}
-    <div class="card">
-      <img src="{{ item.img_url }}" alt="{{ item.title }}" onerror="this.style.display='none'">
-      <span class="badge">{{ item.source }} • {{ item.title }}</span>
+  <aside class="sidebar">
+    <div>
+      <div class="brand">✦ QueryMind AI</div>
+      <a class="new-chat-btn" href="/new">📝 New chat</a>
+      <div class="recent-label">Recent</div>
+      <button type="button" class="recent-item active" onclick="fillPrompt('New Chat')">
+        <span>New Chat</span><span>&gt;</span>
+      </button>
+      <button type="button" class="recent-item" onclick="fillPrompt('good evening images')">
+        <span>good evening images</span><span>&gt;</span>
+      </button>
+      <button type="button" class="export-btn" onclick="exportChat()">⬇️ Export Chat (.md)</button>
     </div>
-    {% endfor %}
-  </div>
-  {% endif %}
-</div>
+
+    <div class="profile-card">
+      <div class="profile-left">
+        <div class="avatar-circle">SK</div>
+        <div style="min-width:0;">
+          <div class="profile-name">siva krishna</div>
+          <div class="profile-sub">sivakrishna1500@gmail.c...</div>
+        </div>
+      </div>
+      <span style="color:#64748b;font-size:15px;">⚙️</span>
+    </div>
+  </aside>
+
+  <main class="main">
+    <div class="hero-box">
+      <div class="hero-title">🧠 QueryMind AI</div>
+      <div class="hero-sub">Auto-detect browser images by name or topic • Upload files (+) • Disease prediction • Text or 🎙️ voice</div>
+    </div>
+
+    <div class="divider"></div>
+
+    {% if not answer and not web_images %}
+    <div class="greet-row">
+      <div class="bot-badge">🧠</div>
+      <div>Hi! This is <b>QueryMind AI</b>. Type any name, topic, or question — I'll auto-detect images and help you.</div>
+    </div>
+    {% endif %}
+
+    {% if answer %}
+    <div class="msg-box" id="answerBox">{{ answer }}</div>
+    {% endif %}
+
+    {% if web_images %}
+    <div class="img-grid">
+      {% for item in web_images %}
+      <div class="img-card">
+        <img src="{{ item.img_url }}" alt="{{ item.title }}" onerror="this.style.display='none'">
+        <div class="img-cap">{{ item.source }} • {{ item.title }}</div>
+      </div>
+      {% endfor %}
+    </div>
+    {% endif %}
+
+    <form class="composer-form" method="POST" action="/" enctype="multipart/form-data">
+      <button type="button" class="plus-btn" onclick="toggleFilePanel()" title="Upload file">+</button>
+      <input
+        id="promptInput"
+        class="pill-input"
+        type="text"
+        name="prompt"
+        placeholder="Type any name, topic, or question (auto-detects browser images)..."
+        autocomplete="off"
+      >
+      <button type="button" class="mic-btn" onclick="startVoiceInput()" title="Voice input">🎙️</button>
+      <button type="submit" class="send-btn" title="Send">➤</button>
+    </form>
+
+    <div id="filePanel" class="file-panel">
+      <input type="file" name="doc_file" accept=".pdf,.docx,.pptx,.txt,.png,.jpg,.jpeg,.webp">
+    </div>
+  </main>
+
+  <script>
+    function fillPrompt(txt) {
+      const el = document.getElementById("promptInput");
+      if (el) { el.value = txt; el.focus(); }
+    }
+    function toggleFilePanel() {
+      const p = document.getElementById("filePanel");
+      if (p) p.classList.toggle("open");
+    }
+    function startVoiceInput() {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) { alert("Speech recognition is not supported in this browser."); return; }
+      const rec = new SR();
+      rec.lang = "en-IN";
+      rec.onresult = (e) => {
+        const transcript = e.results[0][0].transcript || "";
+        fillPrompt(transcript);
+      };
+      rec.start();
+    }
+    function exportChat() {
+      const box = document.getElementById("answerBox");
+      const content = "# QueryMind AI Chat\\n\\n" + (box ? box.innerText : "");
+      const blob = new Blob([content], { type: "text/markdown" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "querymind_chat.md";
+      a.click();
+    }
+  </script>
 </body>
 </html>"""
 
@@ -543,23 +899,47 @@ TPL = """<!DOCTYPE html>
 def home():
     answer = ""
     web_images: list[dict[str, str]] = []
+
     if request.method == "POST":
         q = (request.form.get("prompt") or "").strip()
-        if q:
-            q_low = q.lower()
-            is_img = any(w in q_low for w in ["image", "images", "eimages", "photo", "photos", "picture", "wallpaper", "pic"]) or (
-                len(q.split()) <= 3 and "?" not in q_low
-            )
-            if is_img:
+        uploaded = request.files.get("doc_file")
+
+        if uploaded and uploaded.filename:
+            ext = os.path.splitext(uploaded.filename)[1].lower()
+            raw_bytes = uploaded.read()
+            if ext in {".png", ".jpg", ".jpeg", ".webp"}:
+                ans, model_used = analyze_uploaded_image_with_groq(
+                    raw_bytes, ext, q or "Describe this image in detail."
+                )
+                answer = f"{ans}\n\n[Model: {model_used}]" if model_used else ans
+            else:
+                uploaded.seek(0)
+                doc_text, meta = extract_document_text(uploaded, ext)
+                if doc_text:
+                    ans, model_used = call_groq(
+                        "You are QueryMind AI. Summarize and answer questions based on the document.",
+                        f"File ({uploaded.filename}, {meta}):\n{doc_text}\n\nQuestion: {q or 'Summarize this document.'}",
+                    )
+                    answer = f"{ans}\n\n[Model: {model_used}]" if model_used else ans
+                else:
+                    answer = "Could not extract text from the uploaded file."
+        elif q:
+            if should_auto_detect_image(q):
                 web_images = search_sources_images(q, limit=3)
-                answer = f"Browser image results for: {q}" if web_images else f"No images found for: {q}"
+                clean_q = _normalize_image_query(q)
+                answer = (
+                    f"Auto-detected browser image search for **{clean_q}**:"
+                    if web_images
+                    else f"No matching images found for **{clean_q}**."
+                )
             else:
                 ans, model_used = call_groq(
                     f"You are QueryMind AI. Current IST time: {get_current_ist_str()}.",
                     q,
                 )
                 answer = f"{ans}\n\n[Model: {model_used}]" if model_used else ans
-    return render_template_string(TPL, answer=answer, web_images=web_images)
+
+    return render_template_string(UI_TPL, answer=answer, web_images=web_images)
 
 
 @app.route("/new")
