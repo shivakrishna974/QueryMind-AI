@@ -208,24 +208,13 @@ def _normalize_image_query(raw_query: str) -> str:
     return compact or raw_query.strip() or "nature sunrise"
 
 
-def _is_valid_image_url(url: str) -> bool:
-    try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": BROWSER_UA,
-                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                "Referer": "https://www.bing.com/",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=6) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if ctype and "image" not in ctype and "octet-stream" not in ctype:
-                return False
-            chunk = resp.read(1024)
-            return len(chunk) > 200
-    except Exception:
+def _is_usable_image_url(url: str) -> bool:
+    if not url or not url.startswith(("http://", "https://")):
         return False
+    low = url.lower()
+    if any(bad in low for bad in ["placeholder", "blank.gif", "1x1", "pixel", "sprite", "data:image"]):
+        return False
+    return True
 
 
 def _search_bing_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
@@ -247,15 +236,13 @@ def _search_bing_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, 
             turls = re.findall(r'"turl":"(https?://[^"]+)"', raw_html)
             seen: set[str] = set()
             for idx, m_url in enumerate(murls):
-                chosen = ""
-                if m_url not in seen and _is_valid_image_url(m_url):
-                    chosen = m_url
-                elif idx < len(turls) and turls[idx] not in seen and _is_valid_image_url(turls[idx]):
-                    chosen = turls[idx]
-                if chosen:
+                chosen = m_url if _is_usable_image_url(m_url) else (
+                    turls[idx] if idx < len(turls) and _is_usable_image_url(turls[idx]) else ""
+                )
+                if chosen and chosen not in seen:
                     seen.add(chosen)
                     items.append({
-                        "source": "Bing Web",
+                        "source": "Bing Browser",
                         "title": f"{clean_q.title()} #{len(items) + 1}"[:70],
                         "img_url": chosen,
                         "page_url": chosen,
@@ -289,10 +276,10 @@ def _search_ddg_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, s
                 if not isinstance(r_item, dict):
                     continue
                 candidate = str(r_item.get("image") or r_item.get("thumbnail") or "").strip()
-                if candidate and candidate not in seen and _is_valid_image_url(candidate):
+                if _is_usable_image_url(candidate) and candidate not in seen:
                     seen.add(candidate)
                     items.append({
-                        "source": "DuckDuckGo Web",
+                        "source": "DuckDuckGo Browser",
                         "title": str(r_item.get("title") or f"{clean_q.title()} #{len(items) + 1}")[:70],
                         "img_url": candidate,
                         "page_url": str(r_item.get("url") or candidate),
@@ -304,52 +291,50 @@ def _search_ddg_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, s
     return items
 
 
+def _search_openverse_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    try:
+        ov = requests.get(
+            "https://api.openverse.org/v1/images/",
+            params={"q": clean_q, "page_size": "8"},
+            headers={"User-Agent": "QueryMindAI/1.0"},
+            timeout=7,
+        )
+        if ov.status_code == 200:
+            for o_item in (ov.json() or {}).get("results") or []:
+                if not isinstance(o_item, dict):
+                    continue
+                img_u = str(o_item.get("url") or o_item.get("thumbnail") or "").strip()
+                if _is_usable_image_url(img_u):
+                    items.append({
+                        "source": "Openverse Web",
+                        "title": str(o_item.get("title") or f"{clean_q.title()} #{len(items) + 1}")[:70],
+                        "img_url": img_u,
+                        "page_url": str(o_item.get("foreign_landing_url") or img_u),
+                    })
+                    if len(items) >= limit:
+                        break
+    except Exception:
+        pass
+    return items[:limit]
+
+
 def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
     cap = min(max(1, limit), 3)
     term = _normalize_image_query(query)
     items: list[dict[str, str]] = []
     existing_urls: set[str] = set()
 
-    for b_item in _search_bing_browser_images(term, limit=cap):
-        if b_item["img_url"] not in existing_urls:
-            existing_urls.add(b_item["img_url"])
-            items.append(b_item)
-            if len(items) >= cap:
-                return items[:cap]
-
-    if len(items) < cap:
-        for d_item in _search_ddg_browser_images(term, limit=cap - len(items)):
-            if d_item["img_url"] not in existing_urls:
-                existing_urls.add(d_item["img_url"])
-                items.append(d_item)
+    for fetcher in (_search_bing_browser_images, _search_ddg_browser_images, _search_openverse_browser_images):
+        if len(items) >= cap:
+            break
+        for it in fetcher(term, limit=cap - len(items)):
+            u = it.get("img_url", "")
+            if u and u not in existing_urls:
+                existing_urls.add(u)
+                items.append(it)
                 if len(items) >= cap:
-                    return items[:cap]
-
-    if len(items) < cap:
-        try:
-            ov = requests.get(
-                "https://api.openverse.org/v1/images/",
-                params={"q": term, "page_size": "8"},
-                headers={"User-Agent": "QueryMindAI/1.0"},
-                timeout=7,
-            )
-            if ov.status_code == 200:
-                for o_item in (ov.json() or {}).get("results") or []:
-                    if not isinstance(o_item, dict):
-                        continue
-                    img_u = str(o_item.get("url") or o_item.get("thumbnail") or "").strip()
-                    if img_u and img_u not in existing_urls and _is_valid_image_url(img_u):
-                        existing_urls.add(img_u)
-                        items.append({
-                            "source": "Openverse Web",
-                            "title": str(o_item.get("title") or f"{term.title()} #{len(items) + 1}")[:70],
-                            "img_url": img_u,
-                            "page_url": str(o_item.get("foreign_landing_url") or img_u),
-                        })
-                        if len(items) >= cap:
-                            break
-        except Exception:
-            pass
+                    break
 
     return items[:cap]
 
@@ -458,6 +443,19 @@ def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: st
     )
 
 
+def _trim_session_messages(msgs: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    trimmed: list[dict[str, Any]] = []
+    for item in msgs[-4:]:
+        clean_item: dict[str, Any] = {
+            "role": str(item.get("role", "user")),
+            "text": str(item.get("text", ""))[:600],
+        }
+        if item.get("web_images"):
+            clean_item["web_images"] = list(item["web_images"])[:3]
+        trimmed.append(clean_item)
+    return trimmed
+
+
 @app.route("/api/images", methods=["GET"])
 def api_images():
     q = (request.args.get("q") or "").strip()
@@ -476,7 +474,8 @@ def api_image_post():
     if not q:
         return jsonify({"error": "Missing 'query'"}), 400
     imgs = search_sources_images(q, limit=limit)
-    return jsonify({"query": _normalize_image_query(q), "images": imgs})
+    urls = [x["img_url"] for x in imgs if x.get("img_url")]
+    return jsonify({"query": _normalize_image_query(q), "images": imgs, "urls": urls})
 
 
 @app.route("/api/chat", methods=["POST"])
@@ -497,7 +496,7 @@ TPL = """<!DOCTYPE html>
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0">
-<title>QueryMind AI Server</title>
+<title>QueryMind AI</title>
 <style>
   * { box-sizing: border-box; margin: 0; padding: 0; }
   body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, sans-serif; background: #f8fafc; color: #0f172a; padding: 24px; }
@@ -516,10 +515,10 @@ TPL = """<!DOCTYPE html>
 </head>
 <body>
 <div class="box">
-  <h1>🧠 QueryMind AI Server</h1>
-  <p>Browser image search + Groq LLM backend. Try typing a name or topic (e.g., <b>Charminar</b> or <b>Good Evening</b>).</p>
+  <h1>QueryMind AI</h1>
+  <p>Ask anything or search browser images.</p>
   <form method="POST" action="/">
-    <input type="text" name="prompt" placeholder="Ask or search images..." autofocus>
+    <input type="text" name="prompt" placeholder="Type here..." autofocus>
     <button type="submit">Send</button>
   </form>
   {% if answer %}
