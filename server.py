@@ -438,8 +438,9 @@ def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
     }
 
     candidates = [
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant",
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.6-27b",
     ]
     last_err = ""
     for model_name in candidates:
@@ -466,13 +467,69 @@ def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
                     if reply:
                         return reply, model_name
             last_err = f"({model_name} -> {r.status_code}): {r.text[:160]}"
-            if r.status_code not in (400, 404):
+            if r.status_code not in (400, 404, 422):
                 return f"Groq API Error {last_err}", ""
         except requests.RequestException as e:
             last_err = f"({model_name}): {e}"
 
     return f"Groq Request Failed {last_err}", ""
 
+
+def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: str) -> tuple[str, str]:
+    groq_key = get_groq_api_key()
+    if not groq_key:
+        return "⚠️ `GROQ_API_KEY` set చేయలేదు.", ""
+
+    mime = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/webp" if ext == ".webp" else "image/png")
+    b64_img = base64.b64encode(img_bytes).decode("utf-8")
+    data_url = f"data:{mime};base64,{b64_img}"
+
+    headers = {
+        "Authorization": f"Bearer {groq_key}",
+        "Content-Type": "application/json",
+    }
+    vision_models = [
+        "qwen/qwen3.6-27b",
+        "openai/gpt-oss-120b",
+    ]
+    for m in vision_models:
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": m,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": "You are QueryMind AI. Analyze the uploaded image clearly and provide concise bullet points.",
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": user_prompt},
+                                {"type": "image_url", "image_url": {"url": data_url}},
+                            ],
+                        },
+                    ],
+                    "temperature": 0.4,
+                },
+                timeout=20,
+            )
+            if r.status_code == 200:
+                choices = r.json().get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    msg = choices[0].get("message") or {}
+                    reply = str(msg.get("content") or "").strip()
+                    if reply:
+                        return reply, m
+        except requests.RequestException:
+            pass
+
+    return call_groq(
+        "You are QueryMind AI. Explain what details the user can ask about their uploaded image.",
+        f"Uploaded image ({ext}) with instruction: {user_prompt}",
+    )
 
 def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: str) -> tuple[str, str]:
     groq_key = get_groq_api_key()
