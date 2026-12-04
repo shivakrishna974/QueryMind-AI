@@ -95,10 +95,35 @@ def detect_language_mode(text: str) -> str:
 def build_language_instruction(text: str) -> str:
     lang = detect_language_mode(text)
     if lang == "te":
-        return "Respond naturally in Telugu script."
+        return "Respond naturally in Telugu script (keep programming code and technical terms clear)."
     if lang == "te-latn":
-        return "Respond naturally in Telugu written in Latin script (Tenglish), matching the user's style."
+        return "Respond naturally in Telugu written in Latin script (Tenglish), matching the user's style (keep code clean and runnable)."
     return "Respond clearly in English."
+
+
+def is_code_request(text: str, selected_tool: str = "") -> bool:
+    if selected_tool == "Code & Reasoning Helper":
+        return True
+    low = (text or "").lower()
+    code_words = [
+        "code", "program", "script", "function", "class", "algorithm",
+        "api", "endpoint", "route", "html", "css", "javascript", "js",
+        "typescript", "ts", "react", "python", "flask", "fastapi", "django",
+        "java", "c++", "cpp", "sql", "query", "regex", "json", "yaml",
+        "docker", "bash", "powershell", "bug", "fix error", "debug"
+    ]
+    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in code_words)
+
+
+def is_news_query(text: str, selected_tool: str = "") -> bool:
+    if selected_tool == "Deep Web & Image Search":
+        return True
+    low = (text or "").lower()
+    news_words = [
+        "news", "article", "articles", "artics", "latest", "update",
+        "updates", "headline", "headlines", "current affairs", "breaking"
+    ]
+    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in news_words)
 
 
 def is_astrology_query(text: str, selected_tool: str = "") -> bool:
@@ -117,13 +142,40 @@ def is_astrology_query(text: str, selected_tool: str = "") -> bool:
     return any(re.search(rf"\b{re.escape(w)}\b", low) for w in astro_words)
 
 
-def format_inline_markdown(text: str) -> str:
-    """Convert basic **bold** markdown safely into HTML."""
-    escaped = re.sub(r"&", "&amp;", text or "")
-    escaped = re.sub(r"<", "&lt;", escaped)
-    escaped = re.sub(r">", "&gt;", escaped)
-    escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
-    return escaped
+def format_response_html(text: str) -> str:
+    """Format code blocks, inline **bold**, and <br> tags cleanly into HTML."""
+    raw = re.sub(r"<br\s*/?>", "\n", text or "", flags=re.IGNORECASE)
+    parts = re.split(r"(```[a-zA-Z0-9_-]*\n[\s\S]*?```)", raw)
+    out: list[str] = []
+
+    for part in parts:
+        if not part:
+            continue
+        m = re.match(r"^```([a-zA-Z0-9_-]*)\n([\s\S]*?)```$", part)
+        if m:
+            lang = m.group(1) or "code"
+            code_body = m.group(2)
+            escaped_code = (
+                code_body.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            )
+            out.append(
+                f'<div class="code-wrap"><div class="code-lang">{lang}</div>'
+                f'<pre class="code-block"><code>{escaped_code}</code></pre></div>'
+            )
+        else:
+            escaped = (
+                part.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            )
+            escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+            escaped = re.sub(r"`([^`\n]+)`", r'<code class="inline-code">\1</code>', escaped)
+            escaped = escaped.replace("\n", "<br>")
+            out.append(f"<span>{escaped}</span>")
+
+    return "".join(out)
 
 
 def extract_document_text(file_storage: Any, ext: str, max_chars: int = 18000) -> tuple[str, str]:
@@ -455,7 +507,7 @@ def should_auto_detect_image(question: str, selected_tool: str = "") -> bool:
         return True
     if selected_tool in ("Disease Prediction", "Code & Reasoning Helper", "Astrology"):
         return False
-    if is_astrology_query(question, selected_tool):
+    if is_code_request(question, selected_tool) or is_astrology_query(question, selected_tool):
         return False
 
     raw = (question or "").strip()
@@ -470,7 +522,6 @@ def should_auto_detect_image(question: str, selected_tool: str = "") -> bool:
         return True
     non_img_hints = [
         "?", "what", "why", "how", "when", "where", "who", "explain", "define",
-        "code", "python", "java", "javascript", "html", "css", "sql", "error",
         "fever", "cough", "pain", "symptom", "disease", "headache", "infection",
         "translate", "summarize", "summary", "write", "create", "build",
         "date", "time", "today", "tomorrow", "now",
@@ -638,7 +689,9 @@ UI_TPL = """<!DOCTYPE html>
     color: #0f172a;
     min-height: 100vh;
     display: flex;
+    overflow-x: hidden;
   }
+
   .sidebar {
     width: 265px;
     min-width: 265px;
@@ -649,14 +702,44 @@ UI_TPL = """<!DOCTYPE html>
     flex-direction: column;
     justify-content: space-between;
     min-height: 100vh;
+    transition: transform 0.28s ease, width 0.28s ease, min-width 0.28s ease, padding 0.28s ease;
+    z-index: 1001;
   }
-  .brand {
-    font-size: 20px;
-    font-weight: 700;
-    color: #0f172a;
+  .sidebar.collapsed {
+    width: 0;
+    min-width: 0;
+    padding: 0;
+    overflow: hidden;
+    border-right: none;
+  }
+  .sidebar-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.45);
+    z-index: 1000;
+  }
+  .sidebar-backdrop.open { display: block; }
+
+  .brand-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
     margin-bottom: 14px;
     padding-left: 6px;
   }
+  .brand { font-size: 20px; font-weight: 700; color: #0f172a; }
+  .close-sb-btn {
+    border: none;
+    background: transparent;
+    color: #64748b;
+    font-size: 18px;
+    cursor: pointer;
+    padding: 4px 8px;
+    border-radius: 8px;
+  }
+  .close-sb-btn:hover { background: #e2e8f0; color: #0f172a; }
+
   .new-chat-btn {
     display: flex;
     align-items: center;
@@ -702,10 +785,7 @@ UI_TPL = """<!DOCTYPE html>
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .recent-item.active {
-    background: #e8eefc;
-    font-weight: 600;
-  }
+  .recent-item.active { background: #e8eefc; font-weight: 600; }
   .recent-item:hover { background: #eef2f6; }
   .del-chat-btn {
     width: 26px;
@@ -721,10 +801,7 @@ UI_TPL = """<!DOCTYPE html>
     justify-content: center;
     flex-shrink: 0;
   }
-  .del-chat-btn:hover {
-    background: #fee2e2;
-    color: #dc2626;
-  }
+  .del-chat-btn:hover { background: #fee2e2; color: #dc2626; }
   .export-btn {
     margin-top: 14px;
     width: 100%;
@@ -771,8 +848,29 @@ UI_TPL = """<!DOCTYPE html>
     max-width: 920px;
     min-width: 0;
     margin: 0 auto;
-    padding: 36px 28px 60px 28px;
+    padding: 24px 28px 60px 28px;
   }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
+  }
+  .sb-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 13px;
+    border-radius: 10px;
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    color: #0f172a;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .sb-toggle-btn:hover { background: #e2e8f0; }
+
   .hero-box {
     background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
     padding: 24px 32px;
@@ -790,15 +888,9 @@ UI_TPL = """<!DOCTYPE html>
     -webkit-text-fill-color: transparent;
     margin-bottom: 6px;
   }
-  .hero-sub {
-    color: #94a3b8;
-    font-size: 14px;
-  }
-  .divider {
-    height: 1px;
-    background: #e2e8f0;
-    margin: 18px 0 24px 0;
-  }
+  .hero-sub { color: #94a3b8; font-size: 14px; }
+  .divider { height: 1px; background: #e2e8f0; margin: 18px 0 24px 0; }
+
   .chat-thread {
     border: 1px solid #e2e8f0;
     border-radius: 16px;
@@ -820,9 +912,8 @@ UI_TPL = """<!DOCTYPE html>
     align-items: flex-start;
     gap: 12px;
     font-size: 14px;
-    line-height: 1.55;
+    line-height: 1.6;
     color: #1e293b;
-    white-space: pre-wrap;
   }
   .bot-badge {
     width: 30px;
@@ -834,6 +925,42 @@ UI_TPL = """<!DOCTYPE html>
     justify-content: center;
     font-size: 16px;
     flex-shrink: 0;
+  }
+  .bot-content {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .inline-code {
+    background: #e2e8f0;
+    color: #0f172a;
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-family: Consolas, Monaco, monospace;
+    font-size: 12.5px;
+  }
+  .code-wrap {
+    margin: 10px 0;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid #334155;
+    background: #0f172a;
+  }
+  .code-lang {
+    background: #1e293b;
+    color: #93c5fd;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 5px 12px;
+    text-transform: uppercase;
+  }
+  .code-block {
+    padding: 12px;
+    overflow-x: auto;
+    color: #e2e8f0;
+    font-family: Consolas, Monaco, monospace;
+    font-size: 12.5px;
+    line-height: 1.5;
   }
 
   .plus-menu-card {
@@ -859,11 +986,7 @@ UI_TPL = """<!DOCTYPE html>
     align-items: center;
     gap: 6px;
   }
-  .plus-sec-sub {
-    font-size: 12px;
-    color: #64748b;
-    margin-bottom: 10px;
-  }
+  .plus-sec-sub { font-size: 12px; color: #64748b; margin-bottom: 10px; }
   .upload-drop {
     border: 1px dashed #cbd5e1;
     border-radius: 12px;
@@ -888,11 +1011,7 @@ UI_TPL = """<!DOCTYPE html>
     cursor: pointer;
   }
   .upload-btn-label:hover { background: #f1f5f9; }
-  .tool-radio-list {
-    display: flex;
-    flex-direction: column;
-    gap: 8px;
-  }
+  .tool-radio-list { display: flex; flex-direction: column; gap: 8px; }
   .tool-radio-item {
     display: flex;
     align-items: center;
@@ -941,11 +1060,7 @@ UI_TPL = """<!DOCTYPE html>
     overflow: hidden;
     text-overflow: ellipsis;
   }
-  .img-actions {
-    display: flex;
-    gap: 8px;
-    margin-top: 8px;
-  }
+  .img-actions { display: flex; gap: 8px; margin-top: 8px; }
   .img-btn {
     flex: 1;
     padding: 6px 8px;
@@ -966,7 +1081,7 @@ UI_TPL = """<!DOCTYPE html>
     position: fixed;
     inset: 0;
     background: rgba(15, 23, 42, 0.72);
-    z-index: 999;
+    z-index: 1200;
     align-items: center;
     justify-content: center;
     padding: 20px;
@@ -1028,10 +1143,7 @@ UI_TPL = """<!DOCTYPE html>
     color: #0f172a;
     outline: none;
   }
-  .pill-input:focus {
-    background: #ffffff;
-    border-color: #3b82f6;
-  }
+  .pill-input:focus { background: #ffffff; border-color: #3b82f6; }
   .mic-btn {
     width: 38px;
     height: 38px;
@@ -1064,17 +1176,18 @@ UI_TPL = """<!DOCTYPE html>
   }
 
   @media (max-width: 768px) {
-    body {
-      flex-direction: column;
-    }
     .sidebar {
-      width: 100%;
-      min-width: 100%;
-      min-height: auto;
-      border-right: none;
-      border-bottom: 1px solid #e2e8f0;
-      padding: 14px;
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 270px;
+      min-width: 270px;
+      height: 100vh;
+      min-height: 100vh;
+      transform: translateX(-100%);
+      box-shadow: 8px 0 28px rgba(15, 23, 42, 0.22);
     }
+    .sidebar.open { transform: translateX(0); }
     .main {
       width: 100%;
       max-width: 100%;
@@ -1085,31 +1198,23 @@ UI_TPL = """<!DOCTYPE html>
       border-radius: 18px;
       margin-bottom: 14px;
     }
-    .hero-title {
-      font-size: 22px;
-    }
-    .hero-sub {
-      font-size: 12px;
-      line-height: 1.4;
-    }
-    .plus-menu-card.open {
-      grid-template-columns: 1fr;
-      gap: 14px;
-    }
-    .img-grid {
-      grid-template-columns: 1fr;
-    }
-    .pill-input {
-      padding: 0 12px;
-      font-size: 13px;
-    }
+    .hero-title { font-size: 22px; }
+    .hero-sub { font-size: 12px; line-height: 1.4; }
+    .plus-menu-card.open { grid-template-columns: 1fr; gap: 14px; }
+    .img-grid { grid-template-columns: 1fr; }
+    .pill-input { padding: 0 12px; font-size: 13px; }
   }
 </style>
 </head>
 <body>
-  <aside class="sidebar">
+  <div id="sidebarBackdrop" class="sidebar-backdrop" onclick="toggleSidebar(false)"></div>
+
+  <aside id="leftSidebar" class="sidebar">
     <div>
-      <div class="brand">✦ QueryMind AI</div>
+      <div class="brand-row">
+        <div class="brand">✦ QueryMind AI</div>
+        <button type="button" class="close-sb-btn" onclick="toggleSidebar(false)" title="Close sidebar">✕</button>
+      </div>
       <a class="new-chat-btn" href="/new">📝 New chat</a>
       <div class="recent-label">Recent</div>
       {% for chat in session.get("recent_chats", []) %}
@@ -1138,9 +1243,13 @@ UI_TPL = """<!DOCTYPE html>
   </aside>
 
   <main class="main">
+    <div class="topbar">
+      <button type="button" class="sb-toggle-btn" onclick="toggleSidebar()" title="Open/Close Sidebar">☰ Sidebar</button>
+    </div>
+
     <div class="hero-box">
       <div class="hero-title">🧠 QueryMind AI</div>
-      <div class="hero-sub">Auto-detect browser images by name or topic • Upload files (+) • Astrology &amp; disease prediction • Text or 🎙️ voice</div>
+      <div class="hero-sub">Code generator • Auto-detect browser images • Upload files (+) • Astrology &amp; disease prediction • Text or 🎙️ voice</div>
     </div>
 
     <div class="divider"></div>
@@ -1151,7 +1260,7 @@ UI_TPL = """<!DOCTYPE html>
       {% endif %}
       <div class="bot-bubble">
         <div class="bot-badge">🧠</div>
-        <div id="answerBox">{{ (answer_html or "Hi! This is <b>QueryMind AI</b>. Type any name, topic, astrology query, date/time, or question — I'll auto-detect language &amp; images.") | safe }}</div>
+        <div class="bot-content" id="answerBox">{{ (answer_html or "Hi! This is <b>QueryMind AI</b>. Ask for any code, name, topic, astrology query, date/time, or question — I'll auto-detect language &amp; images.") | safe }}</div>
       </div>
 
       {% if web_images %}
@@ -1202,7 +1311,7 @@ UI_TPL = """<!DOCTYPE html>
           class="pill-input"
           type="text"
           name="prompt"
-          placeholder="Type any name, topic, astrology query, or question (auto-detects language & images)..."
+          placeholder="Ask for code, any name, topic, astrology query, or question..."
           autocomplete="off"
         >
         <button type="button" class="mic-btn" onclick="startVoiceInput()" title="Voice input">🎙️</button>
@@ -1225,9 +1334,24 @@ UI_TPL = """<!DOCTYPE html>
   </div>
 
   <script>
+    function isMobileView() { return window.innerWidth <= 768; }
+    function toggleSidebar(forceState) {
+      const sb = document.getElementById("leftSidebar");
+      const bd = document.getElementById("sidebarBackdrop");
+      if (!sb) return;
+      if (isMobileView()) {
+        const shouldOpen = typeof forceState === "boolean" ? forceState : !sb.classList.contains("open");
+        sb.classList.toggle("open", shouldOpen);
+        if (bd) bd.classList.toggle("open", shouldOpen);
+      } else {
+        const shouldCollapse = typeof forceState === "boolean" ? !forceState : !sb.classList.contains("collapsed");
+        sb.classList.toggle("collapsed", shouldCollapse);
+      }
+    }
     function fillPrompt(txt) {
       const el = document.getElementById("promptInput");
       if (el) { el.value = txt; el.focus(); }
+      if (isMobileView()) toggleSidebar(false);
     }
     function togglePlusMenu() {
       const p = document.getElementById("plusMenuCard");
@@ -1348,7 +1472,12 @@ def home():
                     f"You are QueryMind AI. Current IST date & time: {get_current_ist_str()}. "
                     f"{build_language_instruction(q)}"
                 )
-                if is_astrology_query(q, selected_tool):
+                if is_code_request(q, selected_tool):
+                    sys_prompt += (
+                        " You are an expert software engineer. Generate clean, complete, runnable project code "
+                        "inside fenced markdown code blocks (```language ... ```) with brief, clear setup notes."
+                    )
+                elif is_astrology_query(q, selected_tool):
                     sys_prompt += (
                         " Act as QueryMind AI Astrology Guide. Provide insights on rashulu/zodiac, nakshatras, "
                         "planetary influences, and traditional guidance clearly while noting that astrology is for general reflection."
@@ -1358,14 +1487,12 @@ def home():
                         " Act as QueryMind AI Health Assistant. List possible conditions in bullet points, "
                         "general self-care precautions, and urgent red-flag symptoms. Note that this is informational only."
                     )
-                elif selected_tool == "Code & Reasoning Helper":
-                    sys_prompt += " Act as a coding and reasoning assistant with clean structured explanations and code blocks."
-                elif selected_tool == "Deep Web & Image Search":
-                    web_hits = search_web(q, max_results=3)
+                elif is_news_query(q, selected_tool):
+                    web_hits = search_web(q, max_results=4)
                     if web_hits:
                         ctx = "\n".join([f"- {h['title']}: {h['snippet']}" for h in web_hits])
-                        q = f"{q}\n\nWeb snippets:\n{ctx}"
-                    sys_prompt += " Provide structured, thorough key facts and verified details."
+                        q = f"{q}\n\nWeb search results:\n{ctx}"
+                    sys_prompt += " Summarize the key points clearly using bullet points instead of raw HTML tags."
 
                 ans, model_used = call_groq(sys_prompt, q)
                 answer = f"{ans}\n\n[Model: {model_used}]" if model_used else ans
@@ -1373,7 +1500,7 @@ def home():
     return render_template_string(
         UI_TPL,
         user_prompt=user_prompt,
-        answer_html=format_inline_markdown(answer),
+        answer_html=format_response_html(answer),
         web_images=web_images,
         selected_tool=selected_tool,
     )
