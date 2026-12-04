@@ -17,6 +17,10 @@ from pptx import Presentation
 from flask import Flask, request, jsonify, render_template_string, session, redirect, url_for
 
 app = Flask(__name__)
+from asgiref.wsgi import WsgiToAsgi
+
+wsgi_app = app
+app = WsgiToAsgi(wsgi_app)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-server-secret-2026")
 app.config["MAX_CONTENT_LENGTH"] = 15 * 1024 * 1024  # 15 MB upload limit
 
