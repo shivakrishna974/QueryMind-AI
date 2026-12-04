@@ -2,10 +2,12 @@ import os
 import io
 import csv
 import uuid
+import html
 import random
 import base64
 import re
 import urllib.parse
+import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from html.parser import HTMLParser
@@ -33,6 +35,8 @@ BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+_SERVER_IMG_CACHE: dict[str, bytes] = {}
 
 
 def _read_env_value(key_name: str) -> str:
@@ -332,13 +336,11 @@ def search_web(query: str, max_results: int = 5) -> list[dict[str, str]]:
     }
     results: list[dict[str, str]] = []
 
-    # 1. Google News RSS for fresh current-year headlines, articles & sports
     for rss_hit in _search_google_news_rss(query, max_results=max_results):
         results.append(rss_hit)
         if len(results) >= max_results:
             return results
 
-    # 2. DuckDuckGo HTML fallback
     try:
         resp = requests.post(
             "https://html.duckduckgo.com/html/",
@@ -358,7 +360,6 @@ def search_web(query: str, max_results: int = 5) -> list[dict[str, str]]:
     except requests.RequestException:
         pass
 
-    # 3. DuckDuckGo Instant Answer JSON fallback
     if not results:
         try:
             ddg_json = requests.get(
@@ -414,6 +415,75 @@ def _is_usable_image_url(url: str) -> bool:
     return True
 
 
+def fetch_image_bytes_server(url: str) -> bytes | None:
+    """Verify image URL downloads actual image bytes (same as frontend.py, no Streamlit needed)."""
+    if not _is_usable_image_url(url):
+        return None
+    if url in _SERVER_IMG_CACHE:
+        return _SERVER_IMG_CACHE[url]
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": BROWSER_UA,
+                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
+                "Referer": "https://www.bing.com/",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=7) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if ctype and "image" not in ctype and "octet-stream" not in ctype:
+                return None
+            data = resp.read()
+            if data and len(data) > 500:
+                if len(_SERVER_IMG_CACHE) > 200:
+                    _SERVER_IMG_CACHE.clear()
+                _SERVER_IMG_CACHE[url] = data
+                return data
+    except Exception:
+        pass
+    return None
+
+
+def _search_bing_server_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    seen: set[str] = set()
+    try:
+        resp = requests.get(
+            "https://www.bing.com/images/search",
+            params={"q": clean_q, "form": "HDRSC2", "first": "1", "adlt": "moderate"},
+            headers={
+                "User-Agent": BROWSER_UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "en-IN,en;q=0.9",
+            },
+            timeout=8,
+        )
+        if resp.status_code == 200:
+            raw_html = html.unescape(resp.text)
+            murls = re.findall(r'"murl":"(https?://[^"]+)"', raw_html)
+            turls = re.findall(r'"turl":"(https?://[^"]+)"', raw_html)
+            for idx, m_url in enumerate(murls):
+                chosen = ""
+                if fetch_image_bytes_server(m_url) is not None:
+                    chosen = m_url
+                elif idx < len(turls) and fetch_image_bytes_server(turls[idx]) is not None:
+                    chosen = turls[idx]
+                if chosen and chosen not in seen:
+                    seen.add(chosen)
+                    items.append({
+                        "source": "Bing Web",
+                        "title": f"{clean_q.title()} #{len(items) + 1}"[:70],
+                        "img_url": chosen,
+                        "page_url": chosen,
+                    })
+                    if len(items) >= limit:
+                        break
+    except Exception:
+        pass
+    return items[:limit]
+
+
 def _search_ddg_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
     try:
@@ -436,7 +506,7 @@ def _search_ddg_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, s
                 if not isinstance(r_item, dict):
                     continue
                 candidate = str(r_item.get("image") or r_item.get("thumbnail") or "").strip()
-                if _is_usable_image_url(candidate) and candidate not in seen:
+                if candidate and candidate not in seen and fetch_image_bytes_server(candidate) is not None:
                     seen.add(candidate)
                     items.append({
                         "source": "DuckDuckGo Web",
@@ -482,14 +552,15 @@ def _search_openverse_browser_images(clean_q: str, limit: int = 3) -> list[dict[
                 scored.append((score, img_u, title_s, str(o_item.get("foreign_landing_url") or img_u)))
             scored.sort(key=lambda x: x[0], reverse=True)
             for sc, img_u, title_s, page_u in scored:
-                items.append({
-                    "source": "Openverse Web",
-                    "title": (title_s or f"{clean_q.title()} #{len(items) + 1}")[:70],
-                    "img_url": img_u,
-                    "page_url": page_u,
-                })
-                if len(items) >= limit:
-                    break
+                if fetch_image_bytes_server(img_u) is not None:
+                    items.append({
+                        "source": "Openverse Web",
+                        "title": (title_s or f"{clean_q.title()} #{len(items) + 1}")[:70],
+                        "img_url": img_u,
+                        "page_url": page_u,
+                    })
+                    if len(items) >= limit:
+                        break
     except Exception:
         pass
     return items[:limit]
@@ -546,7 +617,7 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
     existing_urls: set[str] = set()
 
-    for fetcher in (_search_ddg_browser_images, _search_openverse_browser_images, _search_unsplash_images):
+    for fetcher in (_search_bing_server_images, _search_ddg_browser_images, _search_openverse_browser_images, _search_unsplash_images):
         if len(items) >= cap:
             break
         for it in fetcher(term, limit=cap - len(items)):
