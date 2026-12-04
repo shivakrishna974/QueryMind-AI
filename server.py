@@ -416,7 +416,7 @@ def _is_usable_image_url(url: str) -> bool:
 
 
 def fetch_image_bytes_server(url: str) -> bytes | None:
-    """Verify image URL downloads actual image bytes (same as frontend.py, no Streamlit needed)."""
+    """Verify image URL downloads actual image bytes (no Streamlit dependency)."""
     if not _is_usable_image_url(url):
         return None
     if url in _SERVER_IMG_CACHE:
@@ -445,9 +445,34 @@ def fetch_image_bytes_server(url: str) -> bytes | None:
     return None
 
 
+def _score_and_pick_images(candidates: list[dict[str, str]], clean_q: str, limit: int = 3) -> list[dict[str, str]]:
+    """Rank images matching query words and add variety so different queries get different images."""
+    q_words = [w.lower() for w in re.findall(r"[a-z0-9]+", clean_q.lower()) if len(w) > 1]
+    scored: list[tuple[int, float, dict[str, str]]] = []
+    seen_urls: set[str] = set()
+
+    for item in candidates:
+        u = (item.get("img_url") or "").strip()
+        if not u or u in seen_urls or not _is_usable_image_url(u):
+            continue
+        seen_urls.add(u)
+        hay = f"{item.get('title', '')} {u}".lower()
+        word_hits = sum(1 for w in q_words if w in hay)
+        scored.append((word_hits, random.random(), item))
+
+    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
+
+    picked: list[dict[str, str]] = []
+    for _, _, item in scored:
+        if fetch_image_bytes_server(item["img_url"]) is not None:
+            picked.append(item)
+            if len(picked) >= limit:
+                break
+    return picked
+
+
 def _search_bing_server_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
-    items: list[dict[str, str]] = []
-    seen: set[str] = set()
+    raw_candidates: list[dict[str, str]] = []
     try:
         resp = requests.get(
             "https://www.bing.com/images/search",
@@ -463,36 +488,31 @@ def _search_bing_server_images(clean_q: str, limit: int = 3) -> list[dict[str, s
             raw_html = html.unescape(resp.text)
             murls = re.findall(r'"murl":"(https?://[^"]+)"', raw_html)
             turls = re.findall(r'"turl":"(https?://[^"]+)"', raw_html)
-            for idx, m_url in enumerate(murls):
-                chosen = ""
-                if fetch_image_bytes_server(m_url) is not None:
-                    chosen = m_url
-                elif idx < len(turls) and fetch_image_bytes_server(turls[idx]) is not None:
-                    chosen = turls[idx]
-                if chosen and chosen not in seen:
-                    seen.add(chosen)
-                    items.append({
+            for idx, m_url in enumerate(murls[:12]):
+                chosen = m_url if _is_usable_image_url(m_url) else (
+                    turls[idx] if idx < len(turls) and _is_usable_image_url(turls[idx]) else ""
+                )
+                if chosen:
+                    raw_candidates.append({
                         "source": "Bing Web",
-                        "title": f"{clean_q.title()} #{len(items) + 1}"[:70],
+                        "title": f"{clean_q.title()} #{len(raw_candidates) + 1}"[:70],
                         "img_url": chosen,
                         "page_url": chosen,
                     })
-                    if len(items) >= limit:
-                        break
     except Exception:
         pass
-    return items[:limit]
+    return _score_and_pick_images(raw_candidates, clean_q, limit=limit)
 
 
 def _search_ddg_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
-    items: list[dict[str, str]] = []
+    raw_candidates: list[dict[str, str]] = []
     try:
         sess = requests.Session()
         sess.headers.update({"User-Agent": BROWSER_UA, "Referer": "https://duckduckgo.com/"})
         tok_res = sess.post("https://duckduckgo.com/", data={"q": clean_q}, timeout=7)
         m = re.search(r'vqd=["\']([^"\']+)["\']', tok_res.text)
         if not m:
-            return items
+            return []
         vqd = m.group(1)
         img_res = sess.get(
             "https://duckduckgo.com/i.js",
@@ -501,36 +521,32 @@ def _search_ddg_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, s
         )
         if img_res.status_code == 200:
             results = (img_res.json() or {}).get("results") or []
-            seen: set[str] = set()
-            for r_item in results:
+            for r_item in results[:12]:
                 if not isinstance(r_item, dict):
                     continue
                 candidate = str(r_item.get("image") or r_item.get("thumbnail") or "").strip()
-                if candidate and candidate not in seen and fetch_image_bytes_server(candidate) is not None:
-                    seen.add(candidate)
-                    items.append({
+                if _is_usable_image_url(candidate):
+                    raw_candidates.append({
                         "source": "DuckDuckGo Web",
-                        "title": str(r_item.get("title") or f"{clean_q.title()} #{len(items) + 1}")[:70],
+                        "title": str(r_item.get("title") or f"{clean_q.title()} #{len(raw_candidates) + 1}")[:70],
                         "img_url": candidate,
                         "page_url": str(r_item.get("url") or candidate),
                     })
-                    if len(items) >= limit:
-                        break
     except Exception:
         pass
-    return items[:limit]
+    return _score_and_pick_images(raw_candidates, clean_q, limit=limit)
 
 
 def _search_openverse_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
-    items: list[dict[str, str]] = []
-    page_num = random.randint(1, 2)
+    raw_candidates: list[dict[str, str]] = []
+    page_num = random.randint(1, 3)
     try:
         ov = requests.get(
             "https://api.openverse.org/v1/images/",
             params={
                 "q": clean_q,
                 "page": str(page_num),
-                "page_size": "12",
+                "page_size": "15",
                 "mature": "false",
             },
             headers={"User-Agent": "QueryMindAI/1.0"},
@@ -538,32 +554,21 @@ def _search_openverse_browser_images(clean_q: str, limit: int = 3) -> list[dict[
         )
         if ov.status_code == 200:
             results = (ov.json() or {}).get("results") or []
-            q_words = [w.lower() for w in clean_q.split() if len(w) > 2]
-            scored = []
             for o_item in results:
                 if not isinstance(o_item, dict):
                     continue
                 img_u = str(o_item.get("url") or o_item.get("thumbnail") or "").strip()
                 title_s = str(o_item.get("title") or "").strip()
-                if not _is_usable_image_url(img_u):
-                    continue
-                haystack = (title_s + " " + img_u).lower()
-                score = sum(1 for kw in q_words if kw in haystack)
-                scored.append((score, img_u, title_s, str(o_item.get("foreign_landing_url") or img_u)))
-            scored.sort(key=lambda x: x[0], reverse=True)
-            for sc, img_u, title_s, page_u in scored:
-                if fetch_image_bytes_server(img_u) is not None:
-                    items.append({
+                if _is_usable_image_url(img_u):
+                    raw_candidates.append({
                         "source": "Openverse Web",
-                        "title": (title_s or f"{clean_q.title()} #{len(items) + 1}")[:70],
+                        "title": (title_s or f"{clean_q.title()} #{len(raw_candidates) + 1}")[:70],
                         "img_url": img_u,
-                        "page_url": page_u,
+                        "page_url": str(o_item.get("foreign_landing_url") or img_u),
                     })
-                    if len(items) >= limit:
-                        break
     except Exception:
         pass
-    return items[:limit]
+    return _score_and_pick_images(raw_candidates, clean_q, limit=limit)
 
 
 def _search_unsplash_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
@@ -617,7 +622,7 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
     existing_urls: set[str] = set()
 
-    for fetcher in (_search_bing_server_images, _search_ddg_browser_images, _search_openverse_browser_images, _search_unsplash_images):
+    for fetcher in (_search_ddg_browser_images, _search_openverse_browser_images, _search_bing_server_images, _search_unsplash_images):
         if len(items) >= cap:
             break
         for it in fetcher(term, limit=cap - len(items)):
