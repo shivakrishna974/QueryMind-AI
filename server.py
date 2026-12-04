@@ -84,7 +84,7 @@ def detect_language_mode(text: str) -> str:
         "undhi", "undi", "unnayi", "ravatledu", "vasthundi", "vasthunnayi", "pettu",
         "pettali", "naku", "meeru", "maku", "ivala", "ivaala", "rep", "repu",
         "jathakam", "rashi", "rashulu", "nakshatram", "grhalu", "panchangam",
-        "telugu", "namaskaram", "chaala", "chala", "baagundi", "bagundi"
+        "telugu", "namaskaram", "chaala", "chala", "baagundi", "bagundi", "ivvu"
     }
     tokens = set(re.findall(r"[a-z]+", low))
     if len(tokens & tenglish_markers) >= 1:
@@ -279,10 +279,14 @@ def search_web(query: str, max_results: int = 4) -> list[dict[str, str]]:
 
 
 def _normalize_image_query(raw_query: str) -> str:
+    fixed = re.sub(r"\bartics\b", "articles", raw_query, flags=re.IGNORECASE)
+    fixed = re.sub(r"\bimaages\b", "images", fixed, flags=re.IGNORECASE)
+    fixed = re.sub(r"\bsun\s+raise\b", "sunrise", fixed, flags=re.IGNORECASE)
+
     stripped = re.sub(
         r"\b(image|images|eimages|photo|photos|picture|pictures|wallpaper|wallpapers|pic|pics|show|me|please|find|search|for|more|another|next|different|new|some|with|in|of|kavali|ivvu|cheyyi|pettu)\b",
         " ",
-        raw_query,
+        fixed,
         flags=re.IGNORECASE,
     )
     compact = re.sub(r"\s+", " ", stripped).strip()
@@ -459,7 +463,7 @@ def should_auto_detect_image(question: str, selected_tool: str = "") -> bool:
         return False
     low = raw.lower()
     explicit_img_words = [
-        "image", "images", "eimages", "photo", "photos", "picture",
+        "image", "images", "eimages", "imaages", "photo", "photos", "picture",
         "pictures", "wallpaper", "wallpapers", "pic", "pics", "show pic"
     ]
     if any(re.search(rf"\b{re.escape(w)}\b", low) for w in explicit_img_words):
@@ -469,7 +473,8 @@ def should_auto_detect_image(question: str, selected_tool: str = "") -> bool:
         "code", "python", "java", "javascript", "html", "css", "sql", "error",
         "fever", "cough", "pain", "symptom", "disease", "headache", "infection",
         "translate", "summarize", "summary", "write", "create", "build",
-        "date", "time", "today", "tomorrow", "now"
+        "date", "time", "today", "tomorrow", "now",
+        "news", "article", "articles", "artics", "latest", "update", "updates"
     ]
     if any(h in low for h in non_img_hints):
         return False
