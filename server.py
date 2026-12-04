@@ -1,33 +1,72 @@
 import os
 import io
 import csv
-import json
 import uuid
-import html
+import random
 import base64
-import hashlib
 import re
 import urllib.parse
-import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from html.parser import HTMLParser
-import streamlit as st
+from typing import Any
+
 import requests
+from pypdf import PdfReader
+from docx import Document as DocxDocument
+from pptx import Presentation
+from flask import Flask, request, jsonify, render_template_string, session, redirect, url_for
 
 try:
-    from gtts import gTTS
-    HAS_GTTS = True
+    from asgiref.wsgi import WsgiToAsgi
 except ImportError:
-    HAS_GTTS = False
+    WsgiToAsgi = None
 
-try:
-    from pypdf import PdfReader
-    HAS_PYPDF = True
-except ImportError:
-    HAS_PYPDF = False
+app = Flask(__name__)
+app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-server-secret-2026")
+app.config["MAX_CONTENT_LENGTH"] = 15 * 1024 * 1024  # 15 MB upload limit
 
 IST = timezone(timedelta(hours=5, minutes=30))
+ALLOWED_EXTS = {".pdf", ".docx", ".pptx", ".csv", ".txt", ".png", ".jpg", ".jpeg", ".webp"}
+
+BROWSER_UA = (
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
+    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
+)
+
+
+def _read_env_value(key_name: str) -> str:
+    """Read a key from os.environ or local .env file (handles UTF-8 BOM & quotes)."""
+    env_val = (os.environ.get(key_name) or "").strip()
+    if env_val:
+        return env_val
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    env_path = os.path.join(base_dir, ".env")
+    try:
+        if os.path.exists(env_path):
+            with open(env_path, "r", encoding="utf-8-sig") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    if k.strip() == key_name:
+                        clean_val = v.strip().strip('"').strip("'")
+                        if clean_val:
+                            os.environ[key_name] = clean_val
+                            return clean_val
+    except Exception:
+        pass
+    return ""
+
+
+def get_groq_api_key() -> str:
+    return _read_env_value("GROQ_API_KEY")
+
+
+def get_unsplash_access_key() -> str:
+    return _read_env_value("UNSPLASH_ACCESS_KEY")
 
 
 def get_current_ist_str() -> str:
@@ -39,53 +78,177 @@ def get_current_year() -> int:
     return datetime.now(IST).year
 
 
-def get_groq_api_key() -> str:
-    try:
-        if "GROQ_API_KEY" in st.secrets and st.secrets["GROQ_API_KEY"]:
-            return str(st.secrets["GROQ_API_KEY"]).strip()
-    except Exception:
-        pass
+def detect_language_mode(text: str) -> str:
+    """Detect Telugu script, Telugu in Latin script (Tenglish), or English."""
+    raw = (text or "").strip()
+    if not raw:
+        return "en"
+    if any("\u0c00" <= ch <= "\u0c7f" for ch in raw):
+        return "te"
 
-    env_val = (os.getenv("GROQ_API_KEY") or "").strip()
-    if env_val:
-        return env_val
-
-    base_dir = os.path.dirname(os.path.abspath(__file__))
-    env_path = os.path.join(base_dir, ".env")
-    if os.path.exists(env_path):
-        try:
-            with open(env_path, "r", encoding="utf-8-sig") as f:
-                for line in f:
-                    line = line.strip()
-                    if not line or line.startswith("#") or "=" not in line:
-                        continue
-                    k, v = line.split("=", 1)
-                    if k.strip() == "GROQ_API_KEY":
-                        clean_val = v.strip().strip('"').strip("'")
-                        if clean_val:
-                            os.environ["GROQ_API_KEY"] = clean_val
-                            return clean_val
-        except Exception:
-            pass
-    return ""
-
-
-SESSIONS_FILE = "chat_sessions.json"
-PROFILE_FILE = "user_profile.json"
-DEFAULT_GREETING = [
-    {
-        "role": "assistant",
-        "content": (
-            f"Hi! This is **QueryMind AI**. Ask for code, latest **{get_current_year()} news/articles/sports**, "
-            "or any question — I'll auto-detect images and help you."
-        )
+    low = raw.lower()
+    tenglish_markers = {
+        "enti", "ela", "eppudu", "ekkada", "enduku", "cheppu", "cheyyi", "cheyali",
+        "undhi", "undi", "unnayi", "ravatledu", "vasthundi", "vasthunnayi", "pettu",
+        "pettali", "naku", "meeru", "maku", "ivala", "ivaala", "rep", "repu",
+        "jathakam", "rashi", "rashulu", "nakshatram", "grhalu", "panchangam",
+        "telugu", "namaskaram", "chaala", "chala", "baagundi", "bagundi", "ivvu"
     }
-]
+    tokens = set(re.findall(r"[a-z]+", low))
+    if len(tokens & tenglish_markers) >= 1:
+        return "te-latn"
+    return "en"
 
-BROWSER_UA = (
-    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
-    "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
-)
+
+def build_language_instruction(text: str) -> str:
+    lang = detect_language_mode(text)
+    if lang == "te":
+        return "Respond naturally in Telugu script (keep programming code and technical terms clear)."
+    if lang == "te-latn":
+        return "Respond naturally in Telugu written in Latin script (Tenglish), matching the user's style (keep code clean and runnable)."
+    return "Respond clearly in English."
+
+
+def is_code_request(text: str, selected_tool: str = "") -> bool:
+    if selected_tool == "Code & Reasoning Helper":
+        return True
+    low = (text or "").lower()
+    code_words = [
+        "code", "program", "script", "function", "class", "algorithm",
+        "api", "endpoint", "route", "html", "css", "javascript", "js",
+        "typescript", "ts", "react", "python", "flask", "fastapi", "django",
+        "java", "c++", "cpp", "sql", "query", "regex", "json", "yaml",
+        "docker", "bash", "powershell", "bug", "fix error", "debug"
+    ]
+    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in code_words)
+
+
+def is_fresh_topic_query(text: str, selected_tool: str = "") -> bool:
+    """Detect news, articles, sports, scores, rankings, or current year updates."""
+    if selected_tool == "Deep Web & Image Search":
+        return True
+    low = (text or "").lower()
+    fresh_words = [
+        "news", "article", "articles", "artics", "latest", "update", "updates",
+        "headline", "headlines", "current affairs", "breaking", "today",
+        "sport", "sports", "cricket", "football", "soccer", "tennis",
+        "badminton", "hockey", "ipl", "world cup", "match", "score", "scores",
+        "standings", "ranking", "rankings", "tournament", "championship",
+        "delimitation", "election", "budget", "bill", "parliament", "policy"
+    ]
+    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in fresh_words)
+
+
+def build_year_scoped_search_query(text: str) -> str:
+    yr = get_current_year()
+    clean = re.sub(r"\bartics\b", "articles", (text or "").strip(), flags=re.IGNORECASE)
+    if str(yr) not in clean:
+        return f"{clean} {yr}".strip()
+    return clean
+
+
+def is_astrology_query(text: str, selected_tool: str = "") -> bool:
+    if selected_tool == "Astrology":
+        return True
+    low = (text or "").lower()
+    astro_words = [
+        "astrology", "horoscope", "zodiac", "rashi", "rashulu", "jathakam",
+        "kundli", "kundali", "nakshatra", "nakshatram", "panchangam", "planet",
+        "planets", "saturn", "jupiter", "rahu", "ketu", "mesha", "vrishabha",
+        "mithuna", "karkataka", "simha", "kanya", "tula", "vrischika",
+        "dhanu", "makara", "kumbha", "meena", "aries", "taurus", "gemini",
+        "cancer", "leo", "virgo", "libra", "scorpio", "sagittarius", "capricorn",
+        "aquarius", "pisces"
+    ]
+    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in astro_words)
+
+
+def format_response_html(text: str) -> str:
+    """Format code blocks, inline **bold**, and <br> tags cleanly into HTML."""
+    raw = re.sub(r"<br\s*/?>", "\n", text or "", flags=re.IGNORECASE)
+    parts = re.split(r"(```[a-zA-Z0-9_-]*\n[\s\S]*?```)", raw)
+    out: list[str] = []
+
+    for part in parts:
+        if not part:
+            continue
+        m = re.match(r"^```([a-zA-Z0-9_-]*)\n([\s\S]*?)```$", part)
+        if m:
+            lang = m.group(1) or "code"
+            code_body = m.group(2)
+            escaped_code = (
+                code_body.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            )
+            out.append(
+                f'<div class="code-wrap"><div class="code-lang">{lang}</div>'
+                f'<pre class="code-block"><code>{escaped_code}</code></pre></div>'
+            )
+        else:
+            escaped = (
+                part.replace("&", "&amp;")
+                .replace("<", "&lt;")
+                .replace(">", "&gt;")
+            )
+            escaped = re.sub(r"\*\*(.+?)\*\*", r"<b>\1</b>", escaped)
+            escaped = re.sub(r"`([^`\n]+)`", r'<code class="inline-code">\1</code>', escaped)
+            escaped = escaped.replace("\n", "<br>")
+            out.append(f"<span>{escaped}</span>")
+
+    return "".join(out)
+
+
+def extract_document_text(file_storage: Any, ext: str, max_chars: int = 18000) -> tuple[str, str]:
+    raw: bytes = file_storage.read()
+    if ext == ".txt":
+        txt = raw.decode("utf-8", errors="replace").strip()
+        return txt[:max_chars], "TXT File"
+
+    if ext == ".csv":
+        decoded = raw.decode("utf-8", errors="replace")
+        rows = list(csv.reader(io.StringIO(decoded)))
+        preview = "\n".join([", ".join(r) for r in rows[:120]])
+        return preview[:max_chars], f"CSV ({len(rows)} rows)"
+
+    if ext == ".pdf":
+        reader = PdfReader(io.BytesIO(raw))
+        parts = []
+        for idx, page in enumerate(reader.pages):
+            t = (page.extract_text() or "").strip()
+            if t:
+                parts.append(f"[Page {idx + 1}]\n{t}")
+            if sum(len(p) for p in parts) >= max_chars:
+                break
+        return "\n\n".join(parts)[:max_chars], f"{len(reader.pages)} page(s)"
+
+    if ext == ".docx":
+        doc = DocxDocument(io.BytesIO(raw))
+        parts = [p.text.strip() for p in doc.paragraphs if p.text and p.text.strip()]
+        for tbl in doc.tables:
+            for row in tbl.rows:
+                cells = [c.text.strip() for c in row.cells if c.text.strip()]
+                if cells:
+                    parts.append(" | ".join(cells))
+        return "\n".join(parts)[:max_chars], "DOCX Document"
+
+    if ext == ".pptx":
+        prs = Presentation(io.BytesIO(raw))
+        parts = []
+        for s_idx, slide in enumerate(prs.slides, start=1):
+            s_lines = []
+            for shape in slide.shapes:
+                if shape.has_text_frame:
+                    t = shape.text_frame.text.strip()
+                    if t:
+                        s_lines.append(t)
+            if s_lines:
+                parts.append(f"[Slide {s_idx}]\n" + "\n".join(s_lines))
+            if sum(len(p) for p in parts) >= max_chars:
+                break
+        return "\n\n".join(parts)[:max_chars], f"{len(prs.slides)} slide(s)"
+
+    return "", "Unsupported"
 
 
 class _DDGParser(HTMLParser):
@@ -133,6 +296,7 @@ class _DDGParser(HTMLParser):
 
 
 def _search_google_news_rss(query: str, max_results: int = 5) -> list[dict[str, str]]:
+    """Fetch fresh news/sports/article headlines via Google News RSS."""
     items: list[dict[str, str]] = []
     try:
         rss_url = (
@@ -160,10 +324,7 @@ def _search_google_news_rss(query: str, max_results: int = 5) -> list[dict[str, 
     return items[:max_results]
 
 
-def search_web_articles_and_news(query: str, max_results: int = 5) -> list[dict[str, str]]:
-    yr = get_current_year()
-    clean_q = re.sub(r"\bartics\b", "articles", query, flags=re.IGNORECASE).strip()
-    scoped_q = clean_q if str(yr) in clean_q else f"{clean_q} {yr}".strip()
+def search_web(query: str, max_results: int = 5) -> list[dict[str, str]]:
     headers = {
         "User-Agent": BROWSER_UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -171,8 +332,8 @@ def search_web_articles_and_news(query: str, max_results: int = 5) -> list[dict[
     }
     results: list[dict[str, str]] = []
 
-    # 1. Google News RSS for fresh current-year news/sports/articles
-    for rss_hit in _search_google_news_rss(scoped_q, max_results=max_results):
+    # 1. Google News RSS for fresh current-year headlines, articles & sports
+    for rss_hit in _search_google_news_rss(query, max_results=max_results):
         results.append(rss_hit)
         if len(results) >= max_results:
             return results
@@ -181,7 +342,7 @@ def search_web_articles_and_news(query: str, max_results: int = 5) -> list[dict[
     try:
         resp = requests.post(
             "https://html.duckduckgo.com/html/",
-            data={"q": scoped_q, "kl": "in-en"},
+            data={"q": query, "kl": "in-en"},
             headers=headers,
             timeout=6,
         )
@@ -194,15 +355,15 @@ def search_web_articles_and_news(query: str, max_results: int = 5) -> list[dict[
                 results.append(item)
                 if len(results) >= max_results:
                     return results
-    except Exception:
+    except requests.RequestException:
         pass
 
-    # 3. DuckDuckGo JSON fallback
+    # 3. DuckDuckGo Instant Answer JSON fallback
     if not results:
         try:
             ddg_json = requests.get(
                 "https://api.duckduckgo.com/",
-                params={"q": scoped_q, "format": "json", "no_html": "1", "skip_disambig": "1"},
+                params={"q": query, "format": "json", "no_html": "1", "skip_disambig": "1"},
                 headers={"User-Agent": BROWSER_UA},
                 timeout=5,
             )
@@ -210,7 +371,7 @@ def search_web_articles_and_news(query: str, max_results: int = 5) -> list[dict[
                 payload = ddg_json.json()
                 if payload.get("AbstractText"):
                     results.append({
-                        "title": str(payload.get("Heading") or scoped_q)[:95],
+                        "title": str(payload.get("Heading") or query)[:95],
                         "url": str(payload.get("AbstractURL") or "https://duckduckgo.com"),
                         "snippet": str(payload.get("AbstractText"))[:240],
                     })
@@ -221,256 +382,47 @@ def search_web_articles_and_news(query: str, max_results: int = 5) -> list[dict[
                             "url": str(topic.get("FirstURL") or "https://duckduckgo.com"),
                             "snippet": str(topic.get("Text"))[:220],
                         })
-        except Exception:
+        except requests.RequestException:
             pass
 
     return results[:max_results]
 
 
-def load_profile() -> dict:
-    if os.path.exists(PROFILE_FILE):
-        try:
-            with open(PROFILE_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict) and data.get("name"):
-                    return {
-                        "name": str(data["name"]).strip(),
-                        "email": str(data.get("email", "")).strip(),
-                    }
-        except Exception:
-            pass
-    return {"name": "siva krishna", "email": ""}
+def _normalize_image_query(raw_query: str) -> str:
+    fixed = re.sub(r"\bartics\b", "articles", raw_query, flags=re.IGNORECASE)
+    fixed = re.sub(r"\bimaages\b", "images", fixed, flags=re.IGNORECASE)
+    fixed = re.sub(r"\bsun\s+raise\b", "sunrise", fixed, flags=re.IGNORECASE)
 
-
-def save_profile(profile: dict):
-    try:
-        with open(PROFILE_FILE, "w", encoding="utf-8") as f:
-            json.dump(profile, f, ensure_ascii=False, indent=2)
-    except Exception as e:
-        print(f"Profile save warning: {e}")
-
-
-def get_initials(name: str) -> str:
-    parts = [p[0].upper() for p in (name or "U").strip().split() if p]
-    return "".join(parts[:2]) or "U"
-
-
-def load_sessions() -> dict:
-    if os.path.exists(SESSIONS_FILE):
-        try:
-            with open(SESSIONS_FILE, "r", encoding="utf-8") as f:
-                data = json.load(f)
-                if isinstance(data, dict) and len(data) > 0:
-                    return data
-        except Exception:
-            pass
-    first_id = str(uuid.uuid4())[:8]
-    return {first_id: {"title": "New Chat", "messages": DEFAULT_GREETING.copy()}}
-
-
-def save_sessions(sessions: dict):
-    try:
-        lightweight = {}
-        for sid, sdata in sessions.items():
-            clean_msgs = []
-            for m in sdata.get("messages", []):
-                m_copy = {
-                    k: v for k, v in m.items()
-                    if k not in ("uploaded_image_b64", "edited_image_b64", "edited_video_b64", "edited_audio_b64")
-                }
-                clean_msgs.append(m_copy)
-            lightweight[sid] = {
-                "title": sdata.get("title", "New Chat"),
-                "messages": clean_msgs,
-            }
-        with open(SESSIONS_FILE, "w", encoding="utf-8") as f:
-            json.dump(lightweight, f, ensure_ascii=False, indent=2, default=str)
-    except Exception as e:
-        print(f"Session save warning: {e}")
-
-
-def build_chat_markdown(session_obj: dict) -> str:
-    title = session_obj.get("title", "QueryMind AI Chat")
-    lines = [f"# {title}", ""]
-    for msg in session_obj.get("messages", []):
-        role_label = "Assistant (QueryMind AI)" if msg.get("role") == "assistant" else "User"
-        lines.append(f"### {role_label}")
-        lines.append(msg.get("content", ""))
-        lines.append("")
-    return "\n".join(lines).strip()
-
-
-@st.cache_data(ttl=600, show_spinner=False)
-def fetch_image_bytes(url: str) -> bytes | None:
-    try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": BROWSER_UA,
-                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                "Referer": "https://www.bing.com/",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=7) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if ctype and "image" not in ctype and "octet-stream" not in ctype:
-                return None
-            data = resp.read()
-            return data if data and len(data) > 500 else None
-    except Exception:
-        return None
-
-
-def text_to_speech_bytes(text: str) -> bytes | None:
-    if not HAS_GTTS:
-        return None
-    clean_text = text.replace("**", "").replace("*", "").replace("#", "").replace("`", "")
-    is_telugu = any("\u0c00" <= ch <= "\u0c7f" for ch in clean_text)
-    lang = "te" if is_telugu else "en"
-    tts = gTTS(text=clean_text[:800], lang=lang, slow=False)
-    buf = io.BytesIO()
-    tts.write_to_fp(buf)
-    buf.seek(0)
-    return buf.read()
-
-
-def _strip_prefixes(q: str) -> str:
-    text = (q or "").strip()
-    prefixes = [
-        "[Search the web with images]",
-        "[Search the web]",
-        "[Disease Prediction]",
-        "[Query our PostgreSQL database]",
-        "[Answer as a coding assistant]",
-    ]
-    for p in prefixes:
-        if text.startswith(p):
-            text = text[len(p):].strip()
-    return text
-
-
-def _clean_image_query(q: str) -> str:
-    text = _strip_prefixes(q)
-    cleaned = re.sub(
-        r"\b(image|images|photo|photos|picture|pictures|wallpaper|wallpapers|pic|pics|eimages|show|me|please|find|search|for)\b",
+    stripped = re.sub(
+        r"\b(image|images|eimages|photo|photos|picture|pictures|wallpaper|wallpapers|pic|pics|show|me|please|find|search|for|more|another|next|different|new|some|with|in|of|kavali|ivvu|cheyyi|pettu)\b",
         " ",
-        text,
+        fixed,
         flags=re.IGNORECASE,
     )
-    compact = re.sub(r"\s+", " ", cleaned).strip()
-    return compact or text.strip() or "nature sunrise"
+    compact = re.sub(r"\s+", " ", stripped).strip()
+    if compact.lower() == "good evening":
+        return "good evening sunset sky"
+    return compact or "nature landscape"
 
 
-def is_code_request(question: str, code_mode: bool = False) -> bool:
-    if code_mode or (question or "").startswith("[Answer as a coding assistant]"):
-        return True
-    low = _strip_prefixes(question).lower()
-    code_words = [
-        "code", "program", "script", "function", "class", "algorithm",
-        "api", "endpoint", "route", "html", "css", "javascript", "js",
-        "typescript", "ts", "react", "python", "flask", "fastapi", "django",
-        "java", "c++", "cpp", "sql", "query", "regex", "json", "debug", "fix error"
-    ]
-    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in code_words)
-
-
-def is_datetime_query(question: str) -> bool:
-    low = _strip_prefixes(question).lower()
-    dt_words = ["date", "time", "today", "tomorrow", "yesterday", "now", "clock", "calendar"]
-    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in dt_words)
-
-
-def is_fresh_topic_query(question: str, web_search_mode: bool = False) -> bool:
-    if web_search_mode or (question or "").startswith("[Search the web]"):
-        return True
-    low = _strip_prefixes(question).lower()
-    fresh_words = [
-        "news", "article", "articles", "artics", "latest", "update", "updates",
-        "headline", "headlines", "current affairs", "breaking",
-        "sport", "sports", "cricket", "football", "soccer", "tennis",
-        "badminton", "hockey", "ipl", "world cup", "match", "score", "scores",
-        "standings", "ranking", "rankings", "tournament", "championship",
-        "delimitation", "election", "budget", "bill", "parliament", "policy"
-    ]
-    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in fresh_words)
-
-
-def should_auto_detect_image(question: str, forced_image_mode: bool = False, code_mode: bool = False) -> bool:
-    if is_code_request(question, code_mode=code_mode) or is_datetime_query(question) or is_fresh_topic_query(question):
+def _is_usable_image_url(url: str) -> bool:
+    if not url or not url.startswith(("http://", "https://")):
         return False
-    if forced_image_mode or question.startswith("[Search the web with images]"):
-        return True
-
-    raw = _strip_prefixes(question).strip()
-    if not raw:
+    low = url.lower()
+    if any(bad in low for bad in ["placeholder", "blank.gif", "1x1", "pixel", "sprite", "data:image", ".tif", ".tiff"]):
         return False
-
-    low = raw.lower()
-    explicit_img_words = [
-        "image", "images", "eimages", "photo", "photos", "picture",
-        "pictures", "wallpaper", "wallpapers", "pic", "pics", "show pic"
-    ]
-    if any(re.search(rf"\b{re.escape(w)}\b", low) for w in explicit_img_words):
-        return True
-
-    non_img_hints = [
-        "?", "what", "why", "how", "when", "where", "who", "explain", "define",
-        "fever", "cough", "pain", "symptom", "disease", "headache", "infection",
-        "translate", "summarize", "summary", "write", "create", "build", "project",
-        "date", "time", "today", "tomorrow", "now", "clock", "calendar",
-        "news", "article", "articles", "artics", "latest", "sport", "sports", "cricket", "football"
-    ]
-    if any(h in low for h in non_img_hints):
-        return False
-
-    words = [w for w in re.split(r"\s+", raw) if w]
-    if 1 <= len(words) <= 4 and all(re.match(r"^[A-Za-z0-9._-]+$", w) for w in words):
-        return True
-
-    return False
+    return True
 
 
-def _search_bing_browser_images(clean_q: str, excluded: set[str], limit: int = 3) -> list[str]:
-    found: list[str] = []
-    try:
-        resp = requests.get(
-            "https://www.bing.com/images/search",
-            params={"q": clean_q, "form": "HDRSC2", "first": "1", "adlt": "moderate"},
-            headers={
-                "User-Agent": BROWSER_UA,
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-IN,en;q=0.9",
-            },
-            timeout=8,
-        )
-        if resp.status_code == 200:
-            raw_html = html.unescape(resp.text)
-            murls = re.findall(r'"murl":"(https?://[^"]+)"', raw_html)
-            turls = re.findall(r'"turl":"(https?://[^"]+)"', raw_html)
-            for idx, m_url in enumerate(murls):
-                if m_url in excluded or m_url in found:
-                    continue
-                if fetch_image_bytes(m_url) is not None:
-                    found.append(m_url)
-                elif idx < len(turls) and turls[idx] not in excluded and turls[idx] not in found:
-                    if fetch_image_bytes(turls[idx]) is not None:
-                        found.append(turls[idx])
-                if len(found) >= limit:
-                    return found[:limit]
-    except Exception:
-        pass
-    return found
-
-
-def _search_ddg_browser_images(clean_q: str, excluded: set[str], limit: int = 3) -> list[str]:
-    found: list[str] = []
+def _search_ddg_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
     try:
         sess = requests.Session()
         sess.headers.update({"User-Agent": BROWSER_UA, "Referer": "https://duckduckgo.com/"})
         tok_res = sess.post("https://duckduckgo.com/", data={"q": clean_q}, timeout=7)
         m = re.search(r'vqd=["\']([^"\']+)["\']', tok_res.text)
         if not m:
-            return found
+            return items
         vqd = m.group(1)
         img_res = sess.get(
             "https://duckduckgo.com/i.js",
@@ -478,867 +430,1188 @@ def _search_ddg_browser_images(clean_q: str, excluded: set[str], limit: int = 3)
             timeout=7,
         )
         if img_res.status_code == 200:
-            items = (img_res.json() or {}).get("results") or []
-            for item in items:
-                if not isinstance(item, dict):
+            results = (img_res.json() or {}).get("results") or []
+            seen: set[str] = set()
+            for r_item in results:
+                if not isinstance(r_item, dict):
                     continue
-                candidate = str(item.get("image") or item.get("thumbnail") or "").strip()
-                if candidate and candidate not in excluded and candidate not in found:
-                    if fetch_image_bytes(candidate) is not None:
-                        found.append(candidate)
-                        if len(found) >= limit:
-                            break
+                candidate = str(r_item.get("image") or r_item.get("thumbnail") or "").strip()
+                if _is_usable_image_url(candidate) and candidate not in seen:
+                    seen.add(candidate)
+                    items.append({
+                        "source": "DuckDuckGo Web",
+                        "title": str(r_item.get("title") or f"{clean_q.title()} #{len(items) + 1}")[:70],
+                        "img_url": candidate,
+                        "page_url": str(r_item.get("url") or candidate),
+                    })
+                    if len(items) >= limit:
+                        break
     except Exception:
         pass
-    return found
+    return items[:limit]
 
 
-def search_web_images(query: str, exclude_urls: list[str] | None = None, limit: int = 3) -> list[str]:
-    clean_q = _clean_image_query(query)
-    excluded = set(exclude_urls or [])
-    found: list[str] = []
+def _search_openverse_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    page_num = random.randint(1, 2)
+    try:
+        ov = requests.get(
+            "https://api.openverse.org/v1/images/",
+            params={
+                "q": clean_q,
+                "page": str(page_num),
+                "page_size": "12",
+                "mature": "false",
+            },
+            headers={"User-Agent": "QueryMindAI/1.0"},
+            timeout=7,
+        )
+        if ov.status_code == 200:
+            results = (ov.json() or {}).get("results") or []
+            q_words = [w.lower() for w in clean_q.split() if len(w) > 2]
+            scored = []
+            for o_item in results:
+                if not isinstance(o_item, dict):
+                    continue
+                img_u = str(o_item.get("url") or o_item.get("thumbnail") or "").strip()
+                title_s = str(o_item.get("title") or "").strip()
+                if not _is_usable_image_url(img_u):
+                    continue
+                haystack = (title_s + " " + img_u).lower()
+                score = sum(1 for kw in q_words if kw in haystack)
+                scored.append((score, img_u, title_s, str(o_item.get("foreign_landing_url") or img_u)))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            for sc, img_u, title_s, page_u in scored:
+                items.append({
+                    "source": "Openverse Web",
+                    "title": (title_s or f"{clean_q.title()} #{len(items) + 1}")[:70],
+                    "img_url": img_u,
+                    "page_url": page_u,
+                })
+                if len(items) >= limit:
+                    break
+    except Exception:
+        pass
+    return items[:limit]
 
-    for u in _search_bing_browser_images(clean_q, excluded, limit=limit):
-        if u not in found:
-            found.append(u)
-            if len(found) >= limit:
-                return found[:limit]
 
-    if len(found) < limit:
-        for u in _search_ddg_browser_images(clean_q, excluded | set(found), limit=limit - len(found)):
-            if u not in found:
-                found.append(u)
-                if len(found) >= limit:
-                    return found[:limit]
+def _search_unsplash_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
+    access_key = get_unsplash_access_key()
+    if not access_key:
+        return []
+    items: list[dict[str, str]] = []
+    page_num = random.randint(1, 2)
+    try:
+        resp = requests.get(
+            "https://api.unsplash.com/search/photos",
+            params={
+                "query": clean_q,
+                "page": str(page_num),
+                "per_page": str(max(limit, 6)),
+                "content_filter": "high",
+            },
+            headers={
+                "Authorization": f"Client-ID {access_key}",
+                "Accept-Version": "v1",
+                "User-Agent": "QueryMindAI/1.0",
+            },
+            timeout=7,
+        )
+        if resp.status_code == 200:
+            photos = (resp.json() or {}).get("results") or []
+            for idx, p in enumerate(photos):
+                if not isinstance(p, dict):
+                    continue
+                urls = p.get("urls") or {}
+                img_u = str(urls.get("regular") or urls.get("small") or urls.get("full") or "").strip()
+                if _is_usable_image_url(img_u):
+                    title_s = str(p.get("alt_description") or p.get("description") or f"{clean_q.title()} #{idx + 1}").strip()
+                    links = p.get("links") or {}
+                    items.append({
+                        "source": "Unsplash Web",
+                        "title": title_s[:70],
+                        "img_url": img_u,
+                        "page_url": str(links.get("html") or img_u),
+                    })
+                    if len(items) >= limit:
+                        break
+    except Exception:
+        pass
+    return items[:limit]
 
-    if len(found) < limit:
-        try:
-            ov = requests.get(
-                "https://api.openverse.org/v1/images/",
-                params={"q": clean_q, "page_size": "8"},
-                headers={"User-Agent": "QueryMindAI/1.0"},
-                timeout=7,
-            )
-            if ov.status_code == 200:
-                results = (ov.json() or {}).get("results") or []
-                for item in results:
-                    if not isinstance(item, dict):
-                        continue
-                    img_u = str(item.get("url") or item.get("thumbnail") or "").strip()
-                    if img_u and img_u not in excluded and img_u not in found:
-                        if fetch_image_bytes(img_u) is not None:
-                            found.append(img_u)
-                            if len(found) >= limit:
-                                return found[:limit]
-        except Exception:
-            pass
 
-    return found[:limit]
+def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
+    cap = min(max(1, limit), 3)
+    term = _normalize_image_query(query)
+    items: list[dict[str, str]] = []
+    existing_urls: set[str] = set()
+
+    for fetcher in (_search_ddg_browser_images, _search_openverse_browser_images, _search_unsplash_images):
+        if len(items) >= cap:
+            break
+        for it in fetcher(term, limit=cap - len(items)):
+            u = it.get("img_url", "")
+            if u and u not in existing_urls:
+                existing_urls.add(u)
+                items.append(it)
+                if len(items) >= cap:
+                    break
+
+    return items[:cap]
 
 
-def call_groq_chat(messages_payload: list[dict], model: str = "openai/gpt-oss-120b", temperature: float = 0.4) -> str:
-    api_key = get_groq_api_key()
-    if not api_key:
-        return "⚠️ `GROQ_API_KEY` set చేయలేదు. Local `.env` file లో లేదా Secrets లో `GROQ_API_KEY = \"gsk_...\"` add చేయండి."
+def should_auto_detect_image(question: str, selected_tool: str = "") -> bool:
+    if selected_tool == "Find & Show Images":
+        return True
+    if selected_tool in ("Disease Prediction", "Code & Reasoning Helper", "Astrology"):
+        return False
+    if is_code_request(question, selected_tool) or is_astrology_query(question, selected_tool) or is_fresh_topic_query(question, selected_tool):
+        return False
+
+    raw = (question or "").strip()
+    if not raw:
+        return False
+    low = raw.lower()
+    explicit_img_words = [
+        "image", "images", "eimages", "imaages", "photo", "photos", "picture",
+        "pictures", "wallpaper", "wallpapers", "pic", "pics", "show pic"
+    ]
+    if any(re.search(rf"\b{re.escape(w)}\b", low) for w in explicit_img_words):
+        return True
+    non_img_hints = [
+        "?", "what", "why", "how", "when", "where", "who", "explain", "define",
+        "fever", "cough", "pain", "symptom", "disease", "headache", "infection",
+        "translate", "summarize", "summary", "write", "create", "build",
+        "date", "time", "today", "tomorrow", "now"
+    ]
+    if any(h in low for h in non_img_hints):
+        return False
+    words = [w for w in re.split(r"\s+", raw) if w]
+    return 1 <= len(words) <= 4 and all(re.match(r"^[A-Za-z0-9._-]+$", w) for w in words)
+
+
+def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
+    groq_key = get_groq_api_key()
+    if not groq_key:
+        return "⚠️ `GROQ_API_KEY` set చేయలేదు. మీ local `.env` file లో `GROQ_API_KEY=gsk_...` add చేయండి.", ""
 
     headers = {
-        "Authorization": f"Bearer {api_key}",
+        "Authorization": f"Bearer {groq_key}",
         "Content-Type": "application/json",
     }
-    models_to_try = [
-        model,
+
+    candidates = [
         "openai/gpt-oss-120b",
         "openai/gpt-oss-20b",
         "qwen/qwen3.8-27b",
-        "llama-3.3-70b-versatile",
     ]
-    seen: list[str] = []
-    for m in models_to_try:
-        if m and m not in seen:
-            seen.append(m)
-
     last_err = ""
-    for m in seen:
+    for model_name in candidates:
         try:
-            res = requests.post(
+            r = requests.post(
                 "https://api.groq.com/openai/v1/chat/completions",
                 headers=headers,
-                json={"model": m, "messages": messages_payload, "temperature": temperature},
-                timeout=30,
+                json={
+                    "model": model_name,
+                    "messages": [
+                        {"role": "system", "content": system_msg},
+                        {"role": "user", "content": user_msg},
+                    ],
+                    "temperature": 0.4,
+                },
+                timeout=20,
             )
-            if res.status_code == 200:
-                data = res.json()
+            if r.status_code == 200:
+                data = r.json()
                 choices = data.get("choices") or []
-                if choices:
-                    return str((choices[0].get("message") or {}).get("content") or "").strip()
-            last_err = f"({m} -> {res.status_code}): {res.text[:160]}"
-        except Exception as e:
-            last_err = f"({m}): {e}"
-    return f"Groq request failed: {last_err}"
+                if choices and isinstance(choices[0], dict):
+                    msg = choices[0].get("message") or {}
+                    reply = str(msg.get("content") or "").strip()
+                    if reply:
+                        return reply, model_name
+            last_err = f"({model_name} -> {r.status_code}): {r.text[:160]}"
+            if r.status_code not in (400, 404, 422):
+                return f"Groq API Error {last_err}", ""
+        except requests.RequestException as e:
+            last_err = f"({model_name}): {e}"
+
+    return f"Groq Request Failed {last_err}", ""
 
 
-def transcribe_with_groq(audio_bytes: bytes, filename: str = "voice.wav") -> str:
-    api_key = get_groq_api_key()
-    if not api_key:
-        return ""
-    try:
-        res = requests.post(
-            "https://api.groq.com/openai/v1/audio/transcriptions",
-            headers={"Authorization": f"Bearer {api_key}"},
-            files={"file": (filename, audio_bytes, "audio/wav")},
-            data={"model": "whisper-large-v3-turbo"},
-            timeout=30,
-        )
-        if res.status_code == 200:
-            return str(res.json().get("text") or "").strip()
-    except Exception:
-        pass
-    return ""
+def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: str) -> tuple[str, str]:
+    groq_key = get_groq_api_key()
+    if not groq_key:
+        return "⚠️ `GROQ_API_KEY` set చేయలేదు.", ""
 
-
-def analyze_image_with_groq(img_bytes: bytes, mime_type: str, question: str) -> str:
-    api_key = get_groq_api_key()
-    if not api_key:
-        return "⚠️ `GROQ_API_KEY` set చేయలేదు."
+    mime = "image/jpeg" if ext in (".jpg", ".jpeg") else ("image/webp" if ext == ".webp" else "image/png")
     b64_img = base64.b64encode(img_bytes).decode("utf-8")
-    data_url = f"data:{mime_type};base64,{b64_img}"
-    payload = [
-        {
-            "role": "user",
-            "content": [
-                {"type": "text", "text": question},
-                {"type": "image_url", "image_url": {"url": data_url}},
-            ],
-        }
+    data_url = f"data:{mime};base64,{b64_img}"
+
+    headers = {
+        "Authorization": f"Bearer {groq_key}",
+        "Content-Type": "application/json",
+    }
+    vision_models = [
+        "qwen/qwen3.8-27b",
+        "openai/gpt-oss-120b",
     ]
-    return call_groq_chat(payload, model="qwen/qwen3.8-27b", temperature=0.4)
+    for m in vision_models:
+        try:
+            r = requests.post(
+                "https://api.groq.com/openai/v1/chat/completions",
+                headers=headers,
+                json={
+                    "model": m,
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": f"You are QueryMind AI. Analyze the uploaded image clearly. {build_language_instruction(user_prompt)}",
+                        },
+                        {
+                            "role": "user",
+                            "content": [
+                                {"type": "text", "text": user_prompt},
+                                {"type": "image_url", "image_url": {"url": data_url}},
+                            ],
+                        },
+                    ],
+                    "temperature": 0.4,
+                },
+                timeout=20,
+            )
+            if r.status_code == 200:
+                choices = r.json().get("choices") or []
+                if choices and isinstance(choices[0], dict):
+                    msg = choices[0].get("message") or {}
+                    reply = str(msg.get("content") or "").strip()
+                    if reply:
+                        return reply, m
+        except requests.RequestException:
+            pass
+
+    return call_groq(
+        f"You are QueryMind AI. {build_language_instruction(user_prompt)}",
+        f"Uploaded image ({ext}) with instruction: {user_prompt}",
+    )
 
 
-def run_local_chat(
-    question: str,
-    history: list[dict],
-    forced_image_mode: bool = False,
-    web_search_mode: bool = False,
-    code_mode: bool = False,
-) -> dict:
+@app.route("/api/images", methods=["GET"])
+def api_images():
+    q = (request.args.get("q") or "").strip()
+    limit = int(request.args.get("limit") or 3)
+    if not q:
+        return jsonify({"error": "Missing query parameter 'q'"}), 400
+    imgs = search_sources_images(q, limit=limit)
+    urls = [x["img_url"] for x in imgs if x.get("img_url")]
+    return jsonify({"query": _normalize_image_query(q), "images": imgs, "urls": urls})
+
+
+@app.route("/api/image", methods=["POST"])
+def api_image_post():
+    payload = request.get_json(silent=True) or {}
+    q = (payload.get("query") or payload.get("prompt") or "").strip()
+    limit = int(payload.get("limit") or 3)
+    if not q:
+        return jsonify({"error": "Missing 'query'"}), 400
+    imgs = search_sources_images(q, limit=limit)
+    urls = [x["img_url"] for x in imgs if x.get("img_url")]
+    return jsonify({"query": _normalize_image_query(q), "images": imgs, "urls": urls})
+
+
+@app.route("/api/chat", methods=["POST"])
+def api_chat():
+    payload = request.get_json(silent=True) or {}
+    q = (payload.get("prompt") or "").strip()
+    if not q:
+        return jsonify({"error": "Missing 'prompt'"}), 400
     yr = get_current_year()
-    ist_now = get_current_ist_str()
-    q_low = question.lower()
-    is_code = is_code_request(question, code_mode=code_mode)
-    is_dt = (not is_code) and is_datetime_query(question) and (not is_fresh_topic_query(question, web_search_mode=web_search_mode))
-    is_fresh = (not is_code) and is_fresh_topic_query(question, web_search_mode=web_search_mode)
-    is_disease = (not is_code) and (not is_dt) and (not is_fresh) and (
-        question.startswith("[Disease Prediction]")
-        or any(w in q_low for w in ["disease", "symptom", "fever", "cough", "headache", "pain", "infection"])
-    )
-    is_img = (not is_disease) and should_auto_detect_image(
-        question, forced_image_mode=forced_image_mode, code_mode=is_code
-    )
-
-    if is_img:
-        clean_q = _clean_image_query(question)
-        imgs = search_web_images(clean_q, limit=3)
-        ans = (
-            f"Web image results for **{clean_q}**:"
-            if imgs
-            else f"No matching images found for **{clean_q}**. Try adding more specific words."
-        )
-        return {"answer": ans, "web_images": imgs}
-
-    if is_dt:
-        clean_q = _strip_prefixes(question)
-        sys_msg = (
-            f"You are QueryMind AI. Current Indian Standard Time (IST): {ist_now}. "
-            "Answer clearly using this exact IST date and time."
-        )
-        msgs = [
-            {"role": "system", "content": sys_msg},
-            {"role": "user", "content": f"{clean_q}\n\nCurrent IST: {ist_now}"},
-        ]
-        llm_ans = call_groq_chat(msgs, temperature=0.2)
-        if llm_ans.startswith(("⚠️", "Groq request failed")):
-            return {"answer": f"**Current Date & Time (IST):** {ist_now}", "web_images": []}
-        return {"answer": f"**Current Date & Time (IST):** {ist_now}\n\n{llm_ans}", "web_images": []}
-
-    if is_fresh:
-        clean_q = _strip_prefixes(question)
-        hits = search_web_articles_and_news(clean_q, max_results=5)
-        if hits:
-            ctx = "\n\nLatest " + str(yr) + " live search results:\n" + "\n".join(
-                [f"- {h['title']}: {h['snippet']} ({h['url']})" for h in hits]
-            )
-            user_prompt_final = f"{clean_q}{ctx}"
-        else:
-            user_prompt_final = (
-                f"{clean_q}\n\nProvide the latest {yr} updates directly in concise bullet points "
-                "without asking the user to paste links or search results."
-            )
-        sys_msg = (
-            f"You are QueryMind AI. Current IST date & time: {ist_now} (Active Year: {yr}). "
-            f"Provide updated {yr} news, articles, and sports highlights directly in concise bullet points. "
-            "Never ask the user to paste search results or URLs."
-        )
-        msgs = [{"role": "system", "content": sys_msg}]
-        for h in history[-4:]:
-            if h.get("role") in ("user", "assistant") and h.get("content"):
-                msgs.append({"role": h["role"], "content": str(h["content"])[:1200]})
-        msgs.append({"role": "user", "content": user_prompt_final})
-        return {"answer": call_groq_chat(msgs, temperature=0.35), "web_images": []}
-
-    if is_disease:
-        clean_q = question.replace("[Disease Prediction]", "").strip()
-        sys_msg = (
-            "You are QueryMind AI Health Assistant. List possible conditions in clear bullet points, "
-            "general precautions/self-care, and red-flag symptoms requiring urgent care. "
-            "Remind the user that this is informational and not a medical diagnosis."
-        )
-        msgs = [{"role": "system", "content": sys_msg}]
-        for h in history[-6:]:
-            if h.get("role") in ("user", "assistant") and h.get("content"):
-                msgs.append({"role": h["role"], "content": str(h["content"])[:1500]})
-        msgs.append({"role": "user", "content": clean_q})
-        return {"answer": call_groq_chat(msgs, temperature=0.35), "web_images": []}
-
-    clean_q = _strip_prefixes(question)
     sys_msg = (
-        f"You are QueryMind AI, a helpful, clear AI assistant. Current IST: {ist_now} (Year: {yr}). "
-        "Format responses cleanly using Markdown and code blocks where helpful. "
+        f"You are QueryMind AI. Current IST date & time: {get_current_ist_str()} "
+        f"(Active Year: {yr}). {build_language_instruction(q)} "
         "Never ask the user to paste search results or URLs."
     )
-    if is_code:
-        sys_msg = (
-            "You are QueryMind AI, an expert software engineer. Generate clean, complete, "
-            "runnable project code inside fenced markdown code blocks (```language ... ```) "
-            "with clear structure and concise setup notes."
-        )
-
-    msgs = [{"role": "system", "content": sys_msg}]
-    for h in history[-6:]:
-        if h.get("role") in ("user", "assistant") and h.get("content"):
-            msgs.append({"role": h["role"], "content": str(h["content"])[:1500]})
-    msgs.append({"role": "user", "content": clean_q})
-    return {"answer": call_groq_chat(msgs, temperature=0.35 if is_code else 0.4), "web_images": []}
+    effective_q = q
+    if is_fresh_topic_query(q):
+        hits = search_web(build_year_scoped_search_query(q), max_results=5)
+        if hits:
+            ctx = "\n".join([f"- {h['title']}: {h['snippet']} ({h['url']})" for h in hits])
+            effective_q = f"{q}\n\nLatest {yr} live search results:\n{ctx}"
+        else:
+            effective_q = f"{q} (Answer directly with the latest {yr} updates without asking for links.)"
+        sys_msg += f" Summarize the {yr} updates directly in clean bullet points."
+    ans, model_used = call_groq(sys_msg, effective_q)
+    return jsonify({"answer": ans, "model": model_used})
 
 
-def run_local_file_analysis(fname: str, raw_bytes: bytes, mime_t: str, question: str) -> dict:
-    low_name = fname.lower()
-    if mime_t.startswith("image/") or low_name.endswith((".png", ".jpg", ".jpeg", ".webp")):
-        ans = analyze_image_with_groq(raw_bytes, mime_t or "image/jpeg", question)
-        return {"answer": ans}
-
-    if low_name.endswith(".pdf") or mime_t == "application/pdf":
-        if not HAS_PYPDF:
-            return {"answer": "Install `pypdf` in `requirements.txt` to read PDF files."}
-        reader = PdfReader(io.BytesIO(raw_bytes))
-        doc_text = "\n".join([(p.extract_text() or "") for p in reader.pages]).strip()
-        if not doc_text:
-            return {"answer": "No readable text found inside this PDF."}
-        msgs = [
-            {"role": "system", "content": "You are QueryMind AI. Summarize and answer questions based on the document content clearly."},
-            {"role": "user", "content": f"Document ({fname}):\n{doc_text[:15000]}\n\nQuestion: {question}"},
-        ]
-        return {"answer": call_groq_chat(msgs, temperature=0.35)}
-
-    if low_name.endswith(".csv") or mime_t == "text/csv":
-        decoded = raw_bytes.decode("utf-8", errors="ignore")
-        rows = list(csv.reader(io.StringIO(decoded)))
-        preview = "\n".join([", ".join(r) for r in rows[:100]])
-        msgs = [
-            {"role": "system", "content": "You are QueryMind AI. Analyze this CSV data clearly."},
-            {"role": "user", "content": f"CSV ({fname}):\n{preview[:15000]}\n\nQuestion: {question}"},
-        ]
-        return {"answer": call_groq_chat(msgs, temperature=0.35)}
-
-    decoded_text = raw_bytes.decode("utf-8", errors="ignore")
-    msgs = [
-        {"role": "system", "content": "You are QueryMind AI. Analyze the file content clearly."},
-        {"role": "user", "content": f"File ({fname}):\n{decoded_text[:15000]}\n\nQuestion: {question}"},
-    ]
-    return {"answer": call_groq_chat(msgs, temperature=0.35)}
-
-
-st.set_page_config(
-    page_title="QueryMind AI",
-    page_icon="🧠",
-    layout="wide",
-    initial_sidebar_state="expanded"
-)
-
-st.markdown("""
+UI_TPL = """<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>QueryMind AI</title>
 <style>
-    .block-container {
-        max-width: 920px;
-        padding-top: 2.6rem;
-        padding-bottom: 4rem;
+  * { box-sizing: border-box; margin: 0; padding: 0; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif;
+    background: #ffffff;
+    color: #0f172a;
+    min-height: 100vh;
+    display: flex;
+    overflow-x: hidden;
+  }
+
+  .sidebar {
+    width: 265px;
+    min-width: 265px;
+    background: #f8fafc;
+    border-right: 1px solid #e2e8f0;
+    padding: 18px 14px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    min-height: 100vh;
+    transition: transform 0.28s ease, width 0.28s ease, min-width 0.28s ease, padding 0.28s ease;
+    z-index: 1001;
+  }
+  .sidebar.collapsed {
+    width: 0;
+    min-width: 0;
+    padding: 0;
+    overflow: hidden;
+    border-right: none;
+  }
+  .sidebar-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.45);
+    z-index: 1000;
+  }
+  .sidebar-backdrop.open { display: block; }
+
+  .brand-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 14px;
+    padding-left: 6px;
+  }
+  .brand { font-size: 20px; font-weight: 700; color: #0f172a; }
+  .close-sb-btn {
+    border: none;
+    background: transparent;
+    color: #64748b;
+    font-size: 18px;
+    cursor: pointer;
+    padding: 4px 8px;
+    border-radius: 8px;
+  }
+  .close-sb-btn:hover { background: #e2e8f0; color: #0f172a; }
+
+  .new-chat-btn {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    padding: 9px 12px;
+    border-radius: 999px;
+    color: #1e293b;
+    font-weight: 600;
+    font-size: 14px;
+    text-decoration: none;
+    margin-bottom: 14px;
+  }
+  .new-chat-btn:hover { background: #eef2f6; }
+  .recent-label {
+    font-size: 12px;
+    font-weight: 600;
+    color: #64748b;
+    padding: 4px 10px 8px 10px;
+  }
+  .recent-row {
+    display: flex;
+    align-items: center;
+    gap: 4px;
+    margin-bottom: 6px;
+  }
+  .recent-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    padding: 8px 12px;
+    border-radius: 999px;
+    font-size: 13px;
+    color: #1e293b;
+    cursor: pointer;
+    border: none;
+    flex: 1;
+    min-width: 0;
+    text-align: left;
+    background: transparent;
+  }
+  .recent-item span:first-child {
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .recent-item.active { background: #e8eefc; font-weight: 600; }
+  .recent-item:hover { background: #eef2f6; }
+  .del-chat-btn {
+    width: 26px;
+    height: 26px;
+    border: none;
+    border-radius: 50%;
+    background: transparent;
+    color: #64748b;
+    font-size: 15px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .del-chat-btn:hover { background: #fee2e2; color: #dc2626; }
+  .export-btn {
+    margin-top: 14px;
+    width: 100%;
+    padding: 9px 12px;
+    border-radius: 10px;
+    border: 1px solid #e2e8f0;
+    background: #ffffff;
+    color: #0f172a;
+    font-size: 13px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .export-btn:hover { background: #f1f5f9; }
+  .profile-card {
+    margin-top: 14px;
+    padding: 10px;
+    border-radius: 14px;
+    background: #ffffff;
+    border: 1px solid #e2e8f0;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .profile-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .avatar-circle {
+    width: 34px;
+    height: 34px;
+    border-radius: 50%;
+    background: linear-gradient(135deg, #2563eb, #4f46e5);
+    color: #ffffff;
+    font-size: 13px;
+    font-weight: 700;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .profile-name { font-size: 13px; font-weight: 600; color: #0f172a; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .profile-sub { font-size: 11px; color: #64748b; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+
+  .main {
+    flex: 1;
+    max-width: 920px;
+    min-width: 0;
+    margin: 0 auto;
+    padding: 24px 28px 60px 28px;
+  }
+  .topbar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    margin-bottom: 12px;
+  }
+  .sb-toggle-btn {
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    padding: 7px 13px;
+    border-radius: 10px;
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    color: #0f172a;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .sb-toggle-btn:hover { background: #e2e8f0; }
+
+  .hero-box {
+    background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
+    padding: 24px 32px;
+    border-radius: 24px;
+    color: #ffffff;
+    border: 1.5px solid #3b82f6;
+    box-shadow: 0 8px 24px rgba(15, 23, 42, 0.22);
+    margin-bottom: 24px;
+  }
+  .hero-title {
+    font-size: 30px;
+    font-weight: 700;
+    background: linear-gradient(90deg, #38bdf8, #818cf8);
+    -webkit-background-clip: text;
+    -webkit-text-fill-color: transparent;
+    margin-bottom: 6px;
+  }
+  .hero-sub { color: #94a3b8; font-size: 14px; }
+  .divider { height: 1px; background: #e2e8f0; margin: 18px 0 24px 0; }
+
+  .chat-thread {
+    border: 1px solid #e2e8f0;
+    border-radius: 16px;
+    background: #f8fafc;
+    padding: 16px;
+    margin-bottom: 18px;
+  }
+  .user-bubble {
+    background: #e8eefc;
+    color: #0f172a;
+    border-radius: 12px;
+    padding: 10px 14px;
+    font-size: 14px;
+    font-weight: 600;
+    margin-bottom: 12px;
+  }
+  .bot-bubble {
+    display: flex;
+    align-items: flex-start;
+    gap: 12px;
+    font-size: 14px;
+    line-height: 1.6;
+    color: #1e293b;
+  }
+  .bot-badge {
+    width: 30px;
+    height: 30px;
+    border-radius: 10px;
+    background: #fce7f3;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    font-size: 16px;
+    flex-shrink: 0;
+  }
+  .bot-content {
+    flex: 1;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+  .inline-code {
+    background: #e2e8f0;
+    color: #0f172a;
+    padding: 1px 5px;
+    border-radius: 5px;
+    font-family: Consolas, Monaco, monospace;
+    font-size: 12.5px;
+  }
+  .code-wrap {
+    margin: 10px 0;
+    border-radius: 12px;
+    overflow: hidden;
+    border: 1px solid #334155;
+    background: #0f172a;
+  }
+  .code-lang {
+    background: #1e293b;
+    color: #93c5fd;
+    font-size: 11px;
+    font-weight: 600;
+    padding: 5px 12px;
+    text-transform: uppercase;
+  }
+  .code-block {
+    padding: 12px;
+    overflow-x: auto;
+    color: #e2e8f0;
+    font-family: Consolas, Monaco, monospace;
+    font-size: 12.5px;
+    line-height: 1.5;
+  }
+
+  .plus-menu-card {
+    display: none;
+    border: 1px solid #cbd5e1;
+    border-radius: 16px;
+    background: #ffffff;
+    padding: 16px 18px;
+    margin-bottom: 14px;
+    box-shadow: 0 4px 16px rgba(15, 23, 42, 0.06);
+  }
+  .plus-menu-card.open {
+    display: grid;
+    grid-template-columns: 1.15fr 0.85fr;
+    gap: 20px;
+  }
+  .plus-sec-title {
+    font-size: 13px;
+    font-weight: 700;
+    color: #0f172a;
+    margin-bottom: 6px;
+    display: flex;
+    align-items: center;
+    gap: 6px;
+  }
+  .plus-sec-sub { font-size: 12px; color: #64748b; margin-bottom: 10px; }
+  .upload-drop {
+    border: 1px dashed #cbd5e1;
+    border-radius: 12px;
+    background: #f8fafc;
+    padding: 12px;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+  }
+  .upload-btn-label {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+    width: fit-content;
+    padding: 7px 14px;
+    border-radius: 9px;
+    border: 1px solid #cbd5e1;
+    background: #ffffff;
+    color: #0f172a;
+    font-size: 13px;
+    font-weight: 600;
+    cursor: pointer;
+  }
+  .upload-btn-label:hover { background: #f1f5f9; }
+  .tool-radio-list { display: flex; flex-direction: column; gap: 8px; }
+  .tool-radio-item {
+    display: flex;
+    align-items: center;
+    gap: 8px;
+    font-size: 13px;
+    color: #1e293b;
+    cursor: pointer;
+  }
+  .tool-radio-item input[type="radio"] {
+    accent-color: #e11d48;
+    width: 15px;
+    height: 15px;
+    cursor: pointer;
+  }
+
+  .img-grid {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+    gap: 14px;
+    margin-top: 14px;
+    width: 100%;
+  }
+  .img-card {
+    border: 1px solid #e2e8f0;
+    border-radius: 12px;
+    padding: 8px;
+    background: #ffffff;
+    min-width: 0;
+    overflow: hidden;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+  }
+  .img-card img {
+    width: 100%;
+    height: 155px;
+    object-fit: cover;
+    border-radius: 8px;
+    display: block;
+  }
+  .img-cap {
+    font-size: 11px;
+    color: #475569;
+    margin-top: 6px;
+    white-space: nowrap;
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+  .img-actions { display: flex; gap: 8px; margin-top: 8px; }
+  .img-btn {
+    flex: 1;
+    padding: 6px 8px;
+    border-radius: 8px;
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    color: #0f172a;
+    font-size: 12px;
+    font-weight: 600;
+    cursor: pointer;
+    text-decoration: none;
+    text-align: center;
+  }
+  .img-btn:hover { background: #e2e8f0; }
+
+  .modal-backdrop {
+    display: none;
+    position: fixed;
+    inset: 0;
+    background: rgba(15, 23, 42, 0.72);
+    z-index: 1200;
+    align-items: center;
+    justify-content: center;
+    padding: 20px;
+  }
+  .modal-backdrop.open { display: flex; }
+  .modal-box {
+    background: #ffffff;
+    border-radius: 16px;
+    max-width: 720px;
+    width: 100%;
+    padding: 16px;
+    box-shadow: 0 20px 50px rgba(0, 0, 0, 0.35);
+  }
+  .modal-box img {
+    width: 100%;
+    max-height: 70vh;
+    object-fit: contain;
+    border-radius: 10px;
+    background: #0f172a;
+  }
+  .modal-footer {
+    display: flex;
+    justify-content: space-between;
+    align-items: center;
+    margin-top: 12px;
+    gap: 10px;
+  }
+
+  .composer-form {
+    display: flex;
+    align-items: center;
+    gap: 10px;
+    margin-top: 12px;
+  }
+  .plus-btn {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    color: #1e293b;
+    font-size: 20px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .plus-btn:hover { background: #e2e8f0; }
+  .pill-input {
+    flex: 1;
+    min-width: 0;
+    height: 44px;
+    padding: 0 18px;
+    border-radius: 30px;
+    border: 1px solid #cbd5e1;
+    background: #f8fafc;
+    font-size: 14px;
+    color: #0f172a;
+    outline: none;
+  }
+  .pill-input:focus { background: #ffffff; border-color: #3b82f6; }
+  .mic-btn {
+    width: 38px;
+    height: 38px;
+    border: none;
+    outline: none;
+    box-shadow: none;
+    background: transparent;
+    color: #475569;
+    font-size: 18px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+  .mic-btn:hover { color: #1a73e8; }
+  .send-btn {
+    width: 40px;
+    height: 40px;
+    border-radius: 50%;
+    border: none;
+    background: linear-gradient(135deg, #1a73e8, #4285f4);
+    color: #ffffff;
+    font-size: 15px;
+    cursor: pointer;
+    display: flex;
+    align-items: center;
+    justify-content: center;
+    flex-shrink: 0;
+  }
+
+  @media (max-width: 768px) {
+    .sidebar {
+      position: fixed;
+      top: 0;
+      left: 0;
+      width: 270px;
+      min-width: 270px;
+      height: 100vh;
+      min-height: 100vh;
+      transform: translateX(-100%);
+      box-shadow: 8px 0 28px rgba(15, 23, 42, 0.22);
+    }
+    .sidebar.open { transform: translateX(0); }
+    .main {
+      width: 100%;
+      max-width: 100%;
+      padding: 16px 12px 36px 12px;
     }
     .hero-box {
-        background: linear-gradient(135deg, #1e293b 0%, #0f172a 100%);
-        padding: 1.5rem 2.2rem;
-        border-radius: 24px;
-        color: white;
-        margin: 0.75rem 0 1.4rem 0;
-        border: 1.5px solid #3b82f6;
-        box-shadow: 0 8px 24px rgba(15, 23, 42, 0.25);
-        overflow: hidden;
-        box-sizing: border-box;
+      padding: 16px 18px;
+      border-radius: 18px;
+      margin-bottom: 14px;
     }
-    .hero-title {
-        font-size: 2rem;
-        font-weight: 700;
-        line-height: 1.25;
-        padding-bottom: 2px;
-        margin: 0;
-        background: linear-gradient(90deg, #38bdf8, #818cf8);
-        -webkit-background-clip: text;
-        -webkit-text-fill-color: transparent;
-    }
-    .hero-sub {
-        color: #94a3b8;
-        font-size: 0.95rem;
-        line-height: 1.45;
-        margin-top: 0.35rem;
-    }
-    .stButton > button, .stDownloadButton > button {
-        border-radius: 12px;
-        font-weight: 500;
-    }
-    section[data-testid="stSidebar"] .block-container {
-        padding-top: 1.2rem !important;
-        padding-left: 0.9rem !important;
-        padding-right: 0.9rem !important;
-    }
-    .sb-top-brand {
-        display: flex;
-        align-items: center;
-        gap: 0.55rem;
-        font-size: 1.25rem;
-        font-weight: 700;
-        color: #0f172a;
-        margin-bottom: 0.85rem;
-    }
-    .sb-group-title {
-        font-size: 0.78rem;
-        font-weight: 600;
-        color: #64748b;
-        margin: 0.55rem 0 0.35rem 0.25rem;
-    }
-    .st-key-new_chat_btn button {
-        background: transparent !important;
-        color: #1e293b !important;
-        border: none !important;
-        border-radius: 999px !important;
-        padding: 0.5rem 0.75rem !important;
-        font-weight: 600 !important;
-        font-size: 0.92rem !important;
-        text-align: left !important;
-        justify-content: flex-start !important;
-        box-shadow: none !important;
-    }
-    section[data-testid="stSidebar"] button[kind="secondary"] {
-        text-align: left !important;
-        justify-content: flex-start !important;
-        background-color: transparent !important;
-        border: none !important;
-        color: #334155 !important;
-        border-radius: 999px !important;
-        padding: 0.42rem 0.75rem !important;
-        font-size: 0.86rem !important;
-        box-shadow: none !important;
-    }
-    section[data-testid="stSidebar"] button[kind="primary"] {
-        text-align: left !important;
-        justify-content: flex-start !important;
-        background: #e8eefc !important;
-        border: none !important;
-        color: #0f172a !important;
-        border-radius: 999px !important;
-        padding: 0.42rem 0.75rem !important;
-        font-size: 0.86rem !important;
-        font-weight: 600 !important;
-        box-shadow: none !important;
-        width: 100% !important;
-    }
-    .sb-profile-footer {
-        margin-top: 0.65rem;
-        padding: 0.55rem 0.65rem;
-        border-radius: 14px;
-        background-color: #f8fafc;
-        border: 1px solid #e2e8f0;
-        display: flex;
-        align-items: center;
-        justify-content: space-between;
-        min-width: 0;
-    }
-    .sb-profile-info { min-width: 0; flex: 1; }
-    .sb-profile-name {
-        font-size: 0.88rem;
-        font-weight: 600;
-        color: #0f172a;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-    }
-    .sb-profile-plan {
-        font-size: 0.73rem;
-        color: #64748b;
-        white-space: nowrap;
-        overflow: hidden;
-        text-overflow: ellipsis;
-    }
-    [data-testid="stImage"] img {
-        max-height: 260px;
-        object-fit: contain;
-        border-radius: 10px;
-    }
-    div[data-testid="stDialog"] [data-testid="stImage"] img {
-        max-height: 78vh !important;
-        width: 100% !important;
-        object-fit: contain !important;
-    }
-    .st-key-plus_toggle_btn button {
-        border-radius: 50% !important;
-        width: 40px !important;
-        height: 40px !important;
-        min-width: 40px !important;
-        padding: 0 !important;
-        border: 1px solid #cbd5e1 !important;
-        background-color: #f8fafc !important;
-        color: #1e293b !important;
-        font-size: 1.35rem !important;
-    }
-    div[data-testid="InputInstructions"], div[data-testid="stTextInput"] small {
-        display: none !important;
-    }
-    div[data-testid="stTextInput"] div[data-baseweb="input"] {
-        border-radius: 30px !important;
-        border: 1px solid #cbd5e1 !important;
-        background-color: #f8fafc !important;
-        padding: 4px 18px !important;
-    }
-
-    /* Borderless Mic Styling */
-    [data-testid="stAudioInput"],
-    [data-testid="stAudioInput"] > div,
-    [data-testid="stAudioInput"] > div > div,
-    [data-testid="stAudioInput"] button {
-        border: none !important;
-        outline: none !important;
-        box-shadow: none !important;
-        background: transparent !important;
-        background-color: transparent !important;
-    }
-    [data-testid="stAudioInput"] {
-        width: 38px !important;
-        min-width: 38px !important;
-        max-width: 38px !important;
-        overflow: hidden !important;
-    }
-    [data-testid="stAudioInput"] > div {
-        padding: 0 !important;
-        width: 38px !important;
-        min-height: 38px !important;
-        display: flex !important;
-        align-items: center !important;
-        justify-content: center !important;
-    }
-    [data-testid="stAudioInput"] button {
-        width: 36px !important;
-        height: 36px !important;
-        padding: 0 !important;
-        color: #475569 !important;
-        display: flex !important;
-        align-items: center !important;
-        justify-content: center !important;
-    }
-    [data-testid="stAudioInput"] button:hover {
-        color: #1a73e8 !important;
-        transform: scale(1.12);
-    }
-    [data-testid="stAudioInput"] canvas,
-    [data-testid="stAudioInput"] [data-testid="stAudioInputWaveformTimeCode"] {
-        display: none !important;
-    }
-
-    button[kind="primary"] {
-        border-radius: 50% !important;
-        width: 40px !important;
-        height: 40px !important;
-        min-width: 40px !important;
-        padding: 0 !important;
-        background: linear-gradient(135deg, #1a73e8, #4285f4) !important;
-        border: none !important;
-        color: white !important;
-    }
+    .hero-title { font-size: 22px; }
+    .hero-sub { font-size: 12px; line-height: 1.4; }
+    .plus-menu-card.open { grid-template-columns: 1fr; gap: 14px; }
+    .img-grid { grid-template-columns: 1fr; }
+    .pill-input { padding: 0 12px; font-size: 13px; }
+  }
 </style>
-""", unsafe_allow_html=True)
+</head>
+<body>
+  <div id="sidebarBackdrop" class="sidebar-backdrop" onclick="toggleSidebar(false)"></div>
 
-if "user_profile" not in st.session_state:
-    st.session_state.user_profile = load_profile()
+  <aside id="leftSidebar" class="sidebar">
+    <div>
+      <div class="brand-row">
+        <div class="brand">✦ QueryMind AI</div>
+        <button type="button" class="close-sb-btn" onclick="toggleSidebar(false)" title="Close sidebar">✕</button>
+      </div>
+      <a class="new-chat-btn" href="/new">📝 New chat</a>
+      <div class="recent-label">Recent</div>
+      {% for chat in session.get("recent_chats", []) %}
+      <div class="recent-row">
+        <button type="button" class="recent-item {% if loop.first %}active{% endif %}" onclick="fillPrompt('{{ chat.prompt or chat.title }}')">
+          <span>{{ chat.title }}</span><span>&gt;</span>
+        </button>
+        <form method="POST" action="/delete_chat/{{ chat.id }}" style="margin:0;">
+          <button type="submit" class="del-chat-btn" title="Delete chat">×</button>
+        </form>
+      </div>
+      {% endfor %}
+      <button type="button" class="export-btn" onclick="exportChat()">⬇️ Export Chat (.md)</button>
+    </div>
 
-if "sessions" not in st.session_state:
-    existing = load_sessions()
-    cleaned = {
-        k: v for k, v in existing.items()
-        if not (v.get("title") == "New Chat" and len(v.get("messages", [])) <= 1)
-    }
-    fresh_id = str(uuid.uuid4())[:8]
-    st.session_state.sessions = {
-        fresh_id: {"title": "New Chat", "messages": DEFAULT_GREETING.copy()},
-        **cleaned,
-    }
-    st.session_state.current_session_id = fresh_id
-
-if st.session_state.current_session_id not in st.session_state.sessions:
-    st.session_state.current_session_id = list(st.session_state.sessions.keys())[0]
-
-if "last_audio_hash" not in st.session_state:
-    st.session_state.last_audio_hash = None
-if "input_counter" not in st.session_state:
-    st.session_state.input_counter = 0
-if "show_plus_menu" not in st.session_state:
-    st.session_state.show_plus_menu = False
-if "selected_mode" not in st.session_state:
-    st.session_state.selected_mode = "✨ Auto (Smart AI)"
-
-sid_now = st.session_state.current_session_id
-current_session = st.session_state.sessions[sid_now]
-
-
-@st.dialog("🔐 Login to QueryMind AI")
-def show_login_dialog(current_profile: dict):
-    with st.form("querymind_login_form", clear_on_submit=False):
-        name_val = st.text_input("Your Name", value=current_profile.get("name", ""))
-        email_val = st.text_input("Email (optional)", value=current_profile.get("email", ""))
-        col_sub, col_out = st.columns([0.65, 0.35])
-        with col_sub:
-            submitted = st.form_submit_button("Save & Continue", type="primary", use_container_width=True)
-        with col_out:
-            signed_out = st.form_submit_button("Guest", use_container_width=True)
-
-    if submitted:
-        clean_name = (name_val or "").strip()
-        if not clean_name:
-            st.warning("Please enter your name to login.")
-        else:
-            st.session_state.user_profile = {"name": clean_name, "email": (email_val or "").strip()}
-            save_profile(st.session_state.user_profile)
-            st.rerun()
-
-    if signed_out:
-        st.session_state.user_profile = {"name": "Guest User", "email": ""}
-        save_profile(st.session_state.user_profile)
-        st.rerun()
-
-
-@st.dialog("🖼️ Full Size Photo", width="large")
-def show_full_image_dialog(img_bytes: bytes):
-    st.image(img_bytes, use_container_width=True)
-    st.download_button(
-        "⬇️ Download Photo (PNG)",
-        data=img_bytes,
-        file_name="querymind_photo.png",
-        mime="image/png",
-        use_container_width=True,
-    )
-
-
-with st.sidebar:
-    st.markdown('<div class="sb-top-brand">✦ QueryMind AI</div>', unsafe_allow_html=True)
-
-    if st.button("📝  New chat", key="new_chat_btn", use_container_width=True):
-        new_id = str(uuid.uuid4())[:8]
-        st.session_state.sessions = {
-            new_id: {"title": "New Chat", "messages": DEFAULT_GREETING.copy()},
-            **st.session_state.sessions,
-        }
-        st.session_state.current_session_id = new_id
-        save_sessions(st.session_state.sessions)
-        st.rerun()
-
-    st.markdown('<div class="sb-group-title">Recent</div>', unsafe_allow_html=True)
-
-    for sid, sdata in list(st.session_state.sessions.items()):
-        c1, c2 = st.columns([0.86, 0.14], vertical_alignment="center")
-        is_active = sid == st.session_state.current_session_id
-        label = f"{sdata['title'][:28]}"
-        btn_type = "primary" if is_active else "secondary"
-        with c1:
-            if st.button(label, key=f"sel_{sid}", use_container_width=True, type=btn_type):
-                st.session_state.current_session_id = sid
-                st.rerun()
-        with c2:
-            if st.button("×", key=f"del_{sid}", use_container_width=True, help="Delete chat"):
-                del st.session_state.sessions[sid]
-                if not st.session_state.sessions:
-                    fresh_id = str(uuid.uuid4())[:8]
-                    st.session_state.sessions[fresh_id] = {
-                        "title": "New Chat",
-                        "messages": DEFAULT_GREETING.copy(),
-                    }
-                st.session_state.current_session_id = list(st.session_state.sessions.keys())[0]
-                save_sessions(st.session_state.sessions)
-                st.rerun()
-
-    st.divider()
-
-    st.download_button(
-        "⬇️ Export Chat (.md)",
-        data=build_chat_markdown(current_session).encode("utf-8"),
-        file_name=f"{current_session.get('title', 'querymind_chat').replace(' ', '_')[:24]}.md",
-        mime="text/markdown",
-        use_container_width=True,
-    )
-
-    active_user = st.session_state.user_profile
-    active_name = active_user.get("name") or "Guest User"
-    active_sub = active_user.get("email") or "QueryMind AI • Pro"
-    initials = get_initials(active_name)
-
-    p_left, p_right = st.columns([0.80, 0.20], vertical_alignment="center")
-    with p_left:
-        st.markdown(f"""
-        <div class="sb-profile-footer">
-            <div style="display:flex; align-items:center; gap:0.55rem; min-width:0; width:100%;">
-                <div style="
-                    width:32px; height:32px; border-radius:50%; flex-shrink:0;
-                    background:linear-gradient(135deg,#2563eb,#4f46e5);
-                    color:#fff; font-size:0.78rem; font-weight:700;
-                    display:flex; align-items:center; justify-content:center;
-                ">{initials}</div>
-                <div class="sb-profile-info">
-                    <div class="sb-profile-name">{active_name}</div>
-                    <div class="sb-profile-plan" title="{active_sub}">{active_sub}</div>
-                </div>
-            </div>
+    <div class="profile-card">
+      <div class="profile-left">
+        <div class="avatar-circle">SK</div>
+        <div style="min-width:0;">
+          <div class="profile-name">siva krishna</div>
+          <div class="profile-sub">sivakrishna1500@gmail.c...</div>
         </div>
-        """, unsafe_allow_html=True)
-    with p_right:
-        if st.button("⚙️", key="open_login_btn", help="Login / Switch User", use_container_width=True):
-            show_login_dialog(active_user)
+      </div>
+      <span style="color:#64748b;font-size:15px;">⚙️</span>
+    </div>
+  </aside>
 
-st.markdown(f"""
-<div class="hero-box">
-    <div class="hero-title">🧠 QueryMind AI</div>
-    <div class="hero-sub">Code generator • {get_current_year()} news, articles &amp; sports • Auto-detect images • Disease prediction • Text or 🎙️ voice</div>
-</div>
-""", unsafe_allow_html=True)
+  <main class="main">
+    <div class="topbar">
+      <button type="button" class="sb-toggle-btn" onclick="toggleSidebar()" title="Open/Close Sidebar">☰ Sidebar</button>
+    </div>
 
-st.divider()
+    <div class="hero-box">
+      <div class="hero-title">🧠 QueryMind AI</div>
+      <div class="hero-sub">Code generator • Live year news, articles &amp; sports • Auto-detect browser images • Astrology &amp; disease prediction</div>
+    </div>
+
+    <div class="divider"></div>
+
+    <div class="chat-thread" id="chatThread">
+      {% if user_prompt %}
+      <div class="user-bubble">👤 {{ user_prompt }}</div>
+      {% endif %}
+      <div class="bot-bubble">
+        <div class="bot-badge">🧠</div>
+        <div class="bot-content" id="answerBox">{{ (answer_html or "Hi! This is <b>QueryMind AI</b>. Ask for code, latest news/articles/sports, astrology, or any question.") | safe }}</div>
+      </div>
+
+      {% if web_images %}
+      <div class="img-grid">
+        {% for item in web_images %}
+        <div class="img-card">
+          <img src="{{ item.img_url }}" alt="{{ item.title }}" onerror="this.closest('.img-card').style.display='none'">
+          <div class="img-cap">{{ item.source }} • {{ item.title }}</div>
+          <div class="img-actions">
+            <button type="button" class="img-btn" onclick="openPreview('{{ item.img_url }}', '{{ item.title }}')">🔍 Preview</button>
+            <a class="img-btn" href="{{ item.img_url }}" download="querymind_image_{{ loop.index }}.jpg" target="_blank" rel="noopener">⬇️ Save</a>
+          </div>
+        </div>
+        {% endfor %}
+      </div>
+      {% endif %}
+    </div>
+
+    <form method="POST" action="/" enctype="multipart/form-data">
+      <div id="plusMenuCard" class="plus-menu-card">
+        <div>
+          <div class="plus-sec-title">📎 Upload Image or File</div>
+          <div class="plus-sec-sub">PNG, JPG, WEBP, PDF, CSV, or TXT</div>
+          <div class="upload-drop">
+            <label for="docFileInput" class="upload-btn-label">⬆️ Upload</label>
+            <span id="fileNameLabel" style="font-size:11px;color:#64748b;">15MB per file • PNG, JPG, WEBP, PDF, CSV, TXT</span>
+            <input id="docFileInput" type="file" name="doc_file" accept=".pdf,.docx,.pptx,.csv,.txt,.png,.jpg,.jpeg,.webp" style="display:none;" onchange="updateFileLabel(this)">
+          </div>
+        </div>
+        <div>
+          <div class="plus-sec-title">🛠️ Choose QueryMind AI Tool</div>
+          <div class="tool-radio-list">
+            {% set tools = ["Auto (Smart AI)", "Astrology", "Disease Prediction", "Deep Web & Image Search", "Find & Show Images", "Code & Reasoning Helper"] %}
+            {% for t in tools %}
+            <label class="tool-radio-item">
+              <input type="radio" name="selected_tool" value="{{ t }}" {% if selected_tool == t %}checked{% endif %}>
+              <span>{{ t }}</span>
+            </label>
+            {% endfor %}
+          </div>
+        </div>
+      </div>
+
+      <div class="composer-form">
+        <button type="button" class="plus-btn" onclick="togglePlusMenu()" title="Upload Image/PDF/CSV or choose QueryMind AI Tools">+</button>
+        <input
+          id="promptInput"
+          class="pill-input"
+          type="text"
+          name="prompt"
+          placeholder="Ask for code, news/articles/sports, astrology, or any question..."
+          autocomplete="off"
+        >
+        <button type="button" class="mic-btn" onclick="startVoiceInput()" title="Voice input">🎙️</button>
+        <button type="submit" class="send-btn" title="Send">➤</button>
+      </div>
+    </form>
+  </main>
+
+  <div id="previewModal" class="modal-backdrop" onclick="closePreview(event)">
+    <div class="modal-box" onclick="event.stopPropagation()">
+      <img id="modalImg" src="" alt="Preview">
+      <div class="modal-footer">
+        <span id="modalTitle" style="font-size:13px;font-weight:600;color:#0f172a;"></span>
+        <div style="display:flex;gap:8px;">
+          <a id="modalSave" class="img-btn" href="" download="querymind_preview.jpg" target="_blank" rel="noopener">⬇️ Save</a>
+          <button type="button" class="img-btn" onclick="document.getElementById('previewModal').classList.remove('open')">✕ Close</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
+  <script>
+    function isMobileView() { return window.innerWidth <= 768; }
+    function toggleSidebar(forceState) {
+      const sb = document.getElementById("leftSidebar");
+      const bd = document.getElementById("sidebarBackdrop");
+      if (!sb) return;
+      if (isMobileView()) {
+        const shouldOpen = typeof forceState === "boolean" ? forceState : !sb.classList.contains("open");
+        sb.classList.toggle("open", shouldOpen);
+        if (bd) bd.classList.toggle("open", shouldOpen);
+      } else {
+        const shouldCollapse = typeof forceState === "boolean" ? !forceState : !sb.classList.contains("collapsed");
+        sb.classList.toggle("collapsed", shouldCollapse);
+      }
+    }
+    function fillPrompt(txt) {
+      const el = document.getElementById("promptInput");
+      if (el) { el.value = txt; el.focus(); }
+      if (isMobileView()) toggleSidebar(false);
+    }
+    function togglePlusMenu() {
+      const p = document.getElementById("plusMenuCard");
+      if (p) p.classList.toggle("open");
+    }
+    function updateFileLabel(input) {
+      const lbl = document.getElementById("fileNameLabel");
+      if (lbl && input.files && input.files.length > 0) {
+        lbl.innerText = "Attached: " + input.files[0].name;
+      }
+    }
+    function openPreview(url, title) {
+      const modal = document.getElementById("previewModal");
+      const img = document.getElementById("modalImg");
+      const cap = document.getElementById("modalTitle");
+      const save = document.getElementById("modalSave");
+      if (img) img.src = url;
+      if (cap) cap.innerText = title || "Image Preview";
+      if (save) save.href = url;
+      if (modal) modal.classList.add("open");
+    }
+    function closePreview(e) {
+      if (e.target.id === "previewModal") {
+        e.currentTarget.classList.remove("open");
+      }
+    }
+    function startVoiceInput() {
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      if (!SR) { alert("Speech recognition is not supported in this browser."); return; }
+      const rec = new SR();
+      rec.lang = "te-IN";
+      rec.onresult = (e) => {
+        const transcript = e.results[0][0].transcript || "";
+        fillPrompt(transcript);
+      };
+      rec.start();
+    }
+    function exportChat() {
+      const box = document.getElementById("answerBox");
+      const content = "# QueryMind AI Chat\\n\\n" + (box ? box.innerText : "");
+      const blob = new Blob([content], { type: "text/markdown" });
+      const a = document.createElement("a");
+      a.href = URL.createObjectURL(blob);
+      a.download = "querymind_chat.md";
+      a.click();
+    }
+  </script>
+</body>
+</html>"""
 
 
-def render_web_images(images: list, msg_idx: int, user_query: str):
-    clean_q = _clean_image_query(user_query)
-    if images and isinstance(images, list):
-        items_to_show = images[:3]
-        if items_to_show:
-            cols = st.columns(3)
-            for idx, url in enumerate(items_to_show):
-                with cols[idx % 3]:
-                    img_bytes = fetch_image_bytes(url)
-                    try:
-                        if img_bytes:
-                            st.image(img_bytes, width=200)
-                            v_col, d_col = st.columns(2)
-                            with v_col:
-                                if st.button("🔍 View", key=f"view_web_{msg_idx}_{idx}", use_container_width=True):
-                                    show_full_image_dialog(img_bytes)
-                            with d_col:
-                                st.download_button(
-                                    "⬇️ Save",
-                                    data=img_bytes,
-                                    file_name=f"querymind_img_{idx + 1}.jpg",
-                                    mime="image/jpeg",
-                                    key=f"dl_web_{msg_idx}_{idx}",
-                                    use_container_width=True,
-                                )
-                        else:
-                            st.image(url, width=200)
-                    except Exception:
-                        pass
+@app.route("/", methods=["GET", "POST"])
+def home():
+    user_prompt = ""
+    answer = ""
+    web_images: list[dict[str, str]] = []
+    selected_tool = session.get("selected_tool") or "Auto (Smart AI)"
 
-        if st.button("🔄 Regenerate Images", key=f"regen_{msg_idx}"):
-            with st.spinner("Fetching new images..."):
-                new_imgs = search_web_images(clean_q, exclude_urls=images, limit=3)
-                if new_imgs:
-                    current_session["messages"][msg_idx]["web_images"] = new_imgs
-                    save_sessions(st.session_state.sessions)
-                    st.rerun()
+    if "recent_chats" not in session or not isinstance(session["recent_chats"], list):
+        session["recent_chats"] = [
+            {"id": "default", "title": "New Chat", "prompt": ""}
+        ]
 
+    if request.method == "POST":
+        q = (request.form.get("prompt") or "").strip()
+        chosen_tool = (request.form.get("selected_tool") or "").strip()
+        if chosen_tool:
+            selected_tool = chosen_tool
+            session["selected_tool"] = selected_tool
+            session.modified = True
 
-for m_idx, msg in enumerate(current_session["messages"]):
-    avatar = "🧠" if msg["role"] == "assistant" else "👤"
-    with st.chat_message(msg["role"], avatar=avatar):
-        if msg.get("uploaded_image_b64"):
-            try:
-                st.image(base64.b64decode(msg["uploaded_image_b64"]), width=180)
-            except Exception:
-                pass
+        uploaded = request.files.get("doc_file")
+        user_prompt = q or (uploaded.filename if uploaded and uploaded.filename else "")
 
-        st.markdown(msg["content"])
-
-        if msg.get("web_images"):
-            prev_q = current_session["messages"][m_idx - 1]["content"] if m_idx > 0 else "images"
-            render_web_images(msg["web_images"], m_idx, prev_q)
-
-        if msg["role"] == "assistant" and m_idx > 0:
-            if st.button("🔊 Listen", key=f"tts_{m_idx}"):
-                if not HAS_GTTS:
-                    st.warning("Add `gTTS` to `requirements.txt` to enable voice playback.")
-                else:
-                    try:
-                        audio_mp3 = text_to_speech_bytes(msg["content"])
-                        if audio_mp3:
-                            st.session_state[f"audio_player_{m_idx}"] = audio_mp3
-                    except Exception as e:
-                        st.error(f"Voice error: {e}")
-            if f"audio_player_{m_idx}" in st.session_state:
-                st.audio(
-                    st.session_state[f"audio_player_{m_idx}"],
-                    format="audio/mp3",
-                    autoplay=True,
-                    key=f"tts_audio_{m_idx}",
-                )
-
-uploaded_file = None
-if st.session_state.show_plus_menu:
-    with st.container(border=True):
-        m_col1, m_col2 = st.columns([0.55, 0.45])
-        with m_col1:
-            st.markdown("**📎 Upload Image or File**")
-            uploaded_file = st.file_uploader(
-                "PNG, JPG, WEBP, PDF, CSV, or TXT",
-                type=["png", "jpg", "jpeg", "webp", "pdf", "csv", "txt"],
-                key=f"uploader_{st.session_state.input_counter}",
-            )
-        with m_col2:
-            st.markdown("**🛠️ Choose QueryMind AI Tool**")
-            modes = [
-                "✨ Auto (Smart AI)",
-                "🩺 Disease Prediction",
-                "🌐 Deep Web & Image Search",
-                "🎨 Find & Show Images",
-                "💻 Code & Reasoning Helper",
-            ]
-            st.session_state.selected_mode = st.radio(
-                "Mode",
-                modes,
-                index=modes.index(st.session_state.selected_mode),
-                label_visibility="collapsed",
-            )
-
-selected_mode = st.session_state.selected_mode
-
-st.markdown("<div style='height: 10px;'></div>", unsafe_allow_html=True)
-plus_col, in_col, mic_col, btn_col = st.columns([0.07, 0.77, 0.08, 0.08], vertical_alignment="center")
-
-with plus_col:
-    if st.button("＋", key="plus_toggle_btn", help="Upload Image/PDF/CSV or choose QueryMind AI Tools"):
-        st.session_state.show_plus_menu = not st.session_state.show_plus_menu
-        st.rerun()
-
-with in_col:
-    placeholder_txt = (
-        f"📎 {uploaded_file.name} attached — ask a question or summarize..."
-        if uploaded_file is not None
-        else f"Ask for code, {get_current_year()} news/articles/sports, date/time, or question..."
-    )
-    user_input = st.text_input(
-        "Ask",
-        key=f"chat_box_{st.session_state.input_counter}",
-        placeholder=placeholder_txt,
-        label_visibility="collapsed"
-    )
-
-with mic_col:
-    audio_val = st.audio_input(
-        "Mic",
-        key=f"mic_box_{st.session_state.input_counter}",
-        label_visibility="collapsed"
-    )
-
-with btn_col:
-    send_clicked = st.button("➤", key="send_btn", type="primary")
-
-voice_prompt = None
-if audio_val is not None:
-    audio_bytes = audio_val.getvalue()
-    audio_hash = hashlib.md5(audio_bytes).hexdigest()
-    if audio_hash != st.session_state.last_audio_hash:
-        st.session_state.last_audio_hash = audio_hash
-        with st.spinner("🎙️ Listening..."):
-            voice_prompt = transcribe_with_groq(audio_bytes, "voice.wav") or None
-
-typed_prompt = user_input.strip() if user_input and user_input.strip() else None
-prompt = voice_prompt or typed_prompt
-
-if not prompt and send_clicked and uploaded_file is not None:
-    prompt = f"Analyze this uploaded file: {uploaded_file.name}"
-
-if prompt:
-    file_to_send = None
-    uploaded_img_b64 = None
-    is_new_upload = False
-
-    if uploaded_file is not None:
-        raw_bytes = uploaded_file.getvalue()
-        mime_t = uploaded_file.type or "application/octet-stream"
-        file_to_send = (uploaded_file.name, raw_bytes, mime_t)
-        is_new_upload = True
-        if mime_t.startswith("image/") or uploaded_file.name.lower().endswith((".png", ".jpg", ".jpeg", ".webp")):
-            uploaded_img_b64 = base64.b64encode(raw_bytes).decode("utf-8")
-
-    clean_display = prompt.replace("[Disease Prediction]", "").strip() if prompt.startswith("[Disease Prediction]") else prompt
-    display_prompt = f"📎 **{file_to_send[0]}**\n\n{clean_display}" if is_new_upload else clean_display
-
-    if current_session["title"] == "New Chat":
-        current_session["title"] = (file_to_send[0] if is_new_upload else clean_display).strip()[:32]
-
-    user_msg_obj = {"role": "user", "content": display_prompt}
-    if uploaded_img_b64 and file_to_send:
-        user_msg_obj["uploaded_image_b64"] = uploaded_img_b64
-        user_msg_obj["uploaded_image_name"] = file_to_send[0]
-        user_msg_obj["uploaded_image_mime"] = file_to_send[2]
-
-    current_session["messages"].append(user_msg_obj)
-    save_sessions(st.session_state.sessions)
-
-    with st.chat_message("user", avatar="👤"):
-        if uploaded_img_b64:
-            st.image(base64.b64decode(uploaded_img_b64), width=180)
-        st.markdown(display_prompt)
-
-    with st.chat_message("assistant", avatar="🧠"):
-        spinner_msg = "Processing..." if file_to_send is not None else "Thinking..."
-        with st.spinner(spinner_msg):
-            if file_to_send is not None:
-                result = run_local_file_analysis(file_to_send[0], file_to_send[1], file_to_send[2], clean_display)
-            else:
-                history_payload = [
-                    {"role": m["role"], "content": m["content"]}
-                    for m in current_session["messages"][:-1]
-                ]
-                mode_prefix = ""
-                forced_img = False
-                is_web_mode = selected_mode == "🌐 Deep Web & Image Search"
-                is_code_mode = selected_mode == "💻 Code & Reasoning Helper"
-                if prompt.startswith("[Disease Prediction]") or selected_mode == "🩺 Disease Prediction":
-                    mode_prefix = "[Disease Prediction] "
-                elif selected_mode == "🎨 Find & Show Images":
-                    forced_img = True
-                result = run_local_chat(
-                    mode_prefix + clean_display,
-                    history_payload,
-                    forced_image_mode=forced_img,
-                    web_search_mode=is_web_mode,
-                    code_mode=is_code_mode,
-                )
-
-            current_session["messages"].append({
-                "role": "assistant",
-                "content": result.get("answer", ""),
-                "web_images": result.get("web_images", []),
+        if q and not any(c.get("title") == q[:28] for c in session["recent_chats"]):
+            session["recent_chats"].insert(0, {
+                "id": str(uuid.uuid4())[:8],
+                "title": q[:28],
+                "prompt": q,
             })
-            save_sessions(st.session_state.sessions)
-            st.session_state.input_counter += 1
-            st.session_state.show_plus_menu = False
-            st.rerun()
+            session["recent_chats"] = session["recent_chats"][:8]
+            session.modified = True
+
+        if uploaded and uploaded.filename:
+            ext = os.path.splitext(uploaded.filename)[1].lower()
+            raw_bytes = uploaded.read()
+            if ext in {".png", ".jpg", ".jpeg", ".webp"}:
+                ans, model_used = analyze_uploaded_image_with_groq(
+                    raw_bytes, ext, q or "Describe this image in detail."
+                )
+                answer = f"{ans}\n\n[Model: {model_used}]" if model_used else ans
+            else:
+                uploaded.seek(0)
+                doc_text, meta = extract_document_text(uploaded, ext)
+                if doc_text:
+                    sys_doc = (
+                        f"You are QueryMind AI. Summarize and answer questions based on the document. "
+                        f"{build_language_instruction(q or doc_text)}"
+                    )
+                    ans, model_used = call_groq(
+                        sys_doc,
+                        f"File ({uploaded.filename}, {meta}):\n{doc_text}\n\nQuestion: {q or 'Summarize this document.'}",
+                    )
+                    answer = f"{ans}\n\n[Model: {model_used}]" if model_used else ans
+                else:
+                    answer = "Could not extract text from the uploaded file."
+        elif q:
+            if should_auto_detect_image(q, selected_tool=selected_tool):
+                web_images = search_sources_images(q, limit=3)
+                clean_q = _normalize_image_query(q)
+                answer = (
+                    f"Browser image results for **{clean_q}**:"
+                    if web_images
+                    else f"No matching images found for **{clean_q}**."
+                )
+            else:
+                yr = get_current_year()
+                sys_prompt = (
+                    f"You are QueryMind AI. Current IST date & time: {get_current_ist_str()} "
+                    f"(Active Year: {yr}). {build_language_instruction(q)} "
+                    "Always answer directly; never ask the user to paste search results or URLs."
+                )
+                effective_q = q
+                if is_code_request(q, selected_tool):
+                    sys_prompt += (
+                        " You are an expert software engineer. Generate clean, complete, runnable project code "
+                        "inside fenced markdown code blocks (```language ... ```) with brief, clear setup notes."
+                    )
+                elif is_astrology_query(q, selected_tool):
+                    sys_prompt += (
+                        f" Act as QueryMind AI Astrology Guide for {yr}. Provide insights on rashulu/zodiac, "
+                        "nakshatras, planetary influences, and traditional guidance clearly while noting that "
+                        "astrology is for general reflection."
+                    )
+                elif selected_tool == "Disease Prediction":
+                    sys_prompt += (
+                        " Act as QueryMind AI Health Assistant. List possible conditions in bullet points, "
+                        "general self-care precautions, and urgent red-flag symptoms. Note that this is informational only."
+                    )
+                elif is_fresh_topic_query(q, selected_tool):
+                    web_hits = search_web(build_year_scoped_search_query(q), max_results=5)
+                    if web_hits:
+                        ctx = "\n".join([f"- {h['title']}: {h['snippet']} ({h['url']})" for h in web_hits])
+                        effective_q = f"{q}\n\nLatest {yr} live search results:\n{ctx}"
+                    else:
+                        effective_q = (
+                            f"{q}\n\nProvide a direct, well-structured {yr} summary in concise bullet points "
+                            "without asking the user to supply links or search results."
+                        )
+                    sys_prompt += (
+                        f" Provide up-to-date {yr} information for news, articles, or sports directly in clean bullet points."
+                    )
+
+                ans, model_used = call_groq(sys_prompt, effective_q)
+                answer = f"{ans}\n\n[Model: {model_used}]" if model_used else ans
+
+    return render_template_string(
+        UI_TPL,
+        user_prompt=user_prompt,
+        answer_html=format_response_html(answer),
+        web_images=web_images,
+        selected_tool=selected_tool,
+    )
+
+
+@app.route("/delete_chat/<chat_id>", methods=["POST"])
+def delete_chat(chat_id: str):
+    chats = session.get("recent_chats") or []
+    session["recent_chats"] = [c for c in chats if c.get("id") != chat_id]
+    if not session["recent_chats"]:
+        session["recent_chats"] = [{"id": "default", "title": "New Chat", "prompt": ""}]
+    session.modified = True
+    return redirect(url_for("home"))
+
+
+@app.route("/new")
+def new_chat():
+    session.clear()
+    return redirect(url_for("home"))
+
+
+@app.route("/health")
+def health():
+    return jsonify({
+        "status": "ok",
+        "year": get_current_year(),
+        "groq_configured": bool(get_groq_api_key()),
+    })
+
+
+asgi_app = WsgiToAsgi(app) if WsgiToAsgi is not None else app
+
+if __name__ == "__main__":
+    port = int(os.environ.get("PORT", 5000))
+    app.run(host="0.0.0.0", port=port)
