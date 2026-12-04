@@ -9,6 +9,7 @@ import hashlib
 import re
 import urllib.parse
 import urllib.request
+import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from html.parser import HTMLParser
 import streamlit as st
@@ -117,12 +118,12 @@ class _DDGParser(HTMLParser):
                 q_part = href.split("uddg=", 1)[1].split("&", 1)[0]
                 href = urllib.parse.unquote(q_part)
             if title_txt and href.startswith("http"):
-                self.results.append({"title": title_txt[:80], "url": href, "snippet": ""})
+                self.results.append({"title": title_txt[:95], "url": href, "snippet": ""})
         elif self._in_snippet and tag in ("a", "div", "span"):
             self._in_snippet = False
             snip_txt = " ".join("".join(self._cur_snippet).split()).strip()
             if snip_txt and self.results and not self.results[-1]["snippet"]:
-                self.results[-1]["snippet"] = snip_txt[:220]
+                self.results[-1]["snippet"] = snip_txt[:240]
 
     def handle_data(self, data: str) -> None:
         if self._in_title:
@@ -131,15 +132,52 @@ class _DDGParser(HTMLParser):
             self._cur_snippet.append(data)
 
 
+def _search_google_news_rss(query: str, max_results: int = 5) -> list[dict[str, str]]:
+    items: list[dict[str, str]] = []
+    try:
+        rss_url = (
+            "https://news.google.com/rss/search?"
+            + urllib.parse.urlencode({"q": query, "hl": "en-IN", "gl": "IN", "ceid": "IN:en"})
+        )
+        r = requests.get(rss_url, headers={"User-Agent": BROWSER_UA}, timeout=6)
+        if r.status_code == 200 and r.text:
+            root = ET.fromstring(r.text)
+            for item_el in root.findall(".//item")[:max_results]:
+                title = (item_el.findtext("title") or "").strip()
+                link = (item_el.findtext("link") or "").strip()
+                pub_date = (item_el.findtext("pubDate") or "").strip()
+                source_el = item_el.find("source")
+                source_name = (source_el.text or "").strip() if source_el is not None else ""
+                if title and link:
+                    snippet_parts = [p for p in [source_name, pub_date] if p]
+                    items.append({
+                        "title": title[:110],
+                        "url": link,
+                        "snippet": " • ".join(snippet_parts) or "Latest news update",
+                    })
+    except Exception:
+        pass
+    return items[:max_results]
+
+
 def search_web_articles_and_news(query: str, max_results: int = 5) -> list[dict[str, str]]:
     yr = get_current_year()
-    scoped_q = query if str(yr) in query else f"{query} {yr}".strip()
+    clean_q = re.sub(r"\bartics\b", "articles", query, flags=re.IGNORECASE).strip()
+    scoped_q = clean_q if str(yr) in clean_q else f"{clean_q} {yr}".strip()
     headers = {
         "User-Agent": BROWSER_UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.9",
     }
     results: list[dict[str, str]] = []
+
+    # 1. Google News RSS for fresh current-year news/sports/articles
+    for rss_hit in _search_google_news_rss(scoped_q, max_results=max_results):
+        results.append(rss_hit)
+        if len(results) >= max_results:
+            return results
+
+    # 2. DuckDuckGo HTML fallback
     try:
         resp = requests.post(
             "https://html.duckduckgo.com/html/",
@@ -159,6 +197,7 @@ def search_web_articles_and_news(query: str, max_results: int = 5) -> list[dict[
     except Exception:
         pass
 
+    # 3. DuckDuckGo JSON fallback
     if not results:
         try:
             ddg_json = requests.get(
@@ -171,16 +210,16 @@ def search_web_articles_and_news(query: str, max_results: int = 5) -> list[dict[
                 payload = ddg_json.json()
                 if payload.get("AbstractText"):
                     results.append({
-                        "title": str(payload.get("Heading") or scoped_q)[:80],
+                        "title": str(payload.get("Heading") or scoped_q)[:95],
                         "url": str(payload.get("AbstractURL") or "https://duckduckgo.com"),
-                        "snippet": str(payload.get("AbstractText"))[:220],
+                        "snippet": str(payload.get("AbstractText"))[:240],
                     })
                 for topic in (payload.get("RelatedTopics") or [])[:max_results]:
                     if isinstance(topic, dict) and topic.get("Text"):
                         results.append({
-                            "title": str(topic.get("Text"))[:65],
+                            "title": str(topic.get("Text"))[:75],
                             "url": str(topic.get("FirstURL") or "https://duckduckgo.com"),
-                            "snippet": str(topic.get("Text"))[:200],
+                            "snippet": str(topic.get("Text"))[:220],
                         })
         except Exception:
             pass
@@ -350,7 +389,8 @@ def is_fresh_topic_query(question: str, web_search_mode: bool = False) -> bool:
         "headline", "headlines", "current affairs", "breaking",
         "sport", "sports", "cricket", "football", "soccer", "tennis",
         "badminton", "hockey", "ipl", "world cup", "match", "score", "scores",
-        "standings", "ranking", "rankings", "tournament", "championship"
+        "standings", "ranking", "rankings", "tournament", "championship",
+        "delimitation", "election", "budget", "bill", "parliament", "policy"
     ]
     return any(re.search(rf"\b{re.escape(w)}\b", low) for w in fresh_words)
 
@@ -623,21 +663,26 @@ def run_local_chat(
     if is_fresh:
         clean_q = _strip_prefixes(question)
         hits = search_web_articles_and_news(clean_q, max_results=5)
-        ctx = ""
         if hits:
-            ctx = "\n\nWeb search results for " + str(yr) + ":\n" + "\n".join(
+            ctx = "\n\nLatest " + str(yr) + " live search results:\n" + "\n".join(
                 [f"- {h['title']}: {h['snippet']} ({h['url']})" for h in hits]
+            )
+            user_prompt_final = f"{clean_q}{ctx}"
+        else:
+            user_prompt_final = (
+                f"{clean_q}\n\nProvide the latest {yr} updates directly in concise bullet points "
+                "without asking the user to paste links or search results."
             )
         sys_msg = (
             f"You are QueryMind AI. Current IST date & time: {ist_now} (Active Year: {yr}). "
-            f"Provide updated {yr} news, articles, and sports highlights using clean bullet points "
-            "based on the provided search results. Include source links when available."
+            f"Provide updated {yr} news, articles, and sports highlights directly in concise bullet points. "
+            "Never ask the user to paste search results or URLs."
         )
         msgs = [{"role": "system", "content": sys_msg}]
         for h in history[-4:]:
             if h.get("role") in ("user", "assistant") and h.get("content"):
                 msgs.append({"role": h["role"], "content": str(h["content"])[:1200]})
-        msgs.append({"role": "user", "content": f"{clean_q}{ctx}"})
+        msgs.append({"role": "user", "content": user_prompt_final})
         return {"answer": call_groq_chat(msgs, temperature=0.35), "web_images": []}
 
     if is_disease:
@@ -657,7 +702,8 @@ def run_local_chat(
     clean_q = _strip_prefixes(question)
     sys_msg = (
         f"You are QueryMind AI, a helpful, clear AI assistant. Current IST: {ist_now} (Year: {yr}). "
-        "Format responses cleanly using Markdown and code blocks where helpful."
+        "Format responses cleanly using Markdown and code blocks where helpful. "
+        "Never ask the user to paste search results or URLs."
     )
     if is_code:
         sys_msg = (
