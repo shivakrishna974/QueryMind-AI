@@ -9,6 +9,8 @@ import hashlib
 import re
 import urllib.parse
 import urllib.request
+from datetime import datetime, timezone, timedelta
+from html.parser import HTMLParser
 import streamlit as st
 import requests
 
@@ -24,6 +26,17 @@ try:
 except ImportError:
     HAS_PYPDF = False
 
+IST = timezone(timedelta(hours=5, minutes=30))
+
+
+def get_current_ist_str() -> str:
+    now_ist = datetime.now(IST)
+    return now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
+
+
+def get_current_year() -> int:
+    return datetime.now(IST).year
+
 
 def get_groq_api_key() -> str:
     try:
@@ -31,7 +44,29 @@ def get_groq_api_key() -> str:
             return str(st.secrets["GROQ_API_KEY"]).strip()
     except Exception:
         pass
-    return (os.getenv("GROQ_API_KEY") or "").strip()
+
+    env_val = (os.getenv("GROQ_API_KEY") or "").strip()
+    if env_val:
+        return env_val
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    env_path = os.path.join(base_dir, ".env")
+    if os.path.exists(env_path):
+        try:
+            with open(env_path, "r", encoding="utf-8-sig") as f:
+                for line in f:
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    if k.strip() == "GROQ_API_KEY":
+                        clean_val = v.strip().strip('"').strip("'")
+                        if clean_val:
+                            os.environ["GROQ_API_KEY"] = clean_val
+                            return clean_val
+        except Exception:
+            pass
+    return ""
 
 
 SESSIONS_FILE = "chat_sessions.json"
@@ -39,7 +74,10 @@ PROFILE_FILE = "user_profile.json"
 DEFAULT_GREETING = [
     {
         "role": "assistant",
-        "content": "Hi! This is **QueryMind AI**. Type any name, topic, or question — I'll auto-detect images and help you."
+        "content": (
+            f"Hi! This is **QueryMind AI**. Ask for code, latest **{get_current_year()} news/articles/sports**, "
+            "or any question — I'll auto-detect images and help you."
+        )
     }
 ]
 
@@ -47,6 +85,107 @@ BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
+
+
+class _DDGParser(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.results: list[dict[str, str]] = []
+        self._in_title = False
+        self._in_snippet = False
+        self._cur_title: list[str] = []
+        self._cur_href = ""
+        self._cur_snippet: list[str] = []
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        attr_map = dict(attrs)
+        cls = str(attr_map.get("class") or "")
+        if tag == "a" and ("result__a" in cls or "result-link" in cls):
+            self._in_title = True
+            self._cur_title = []
+            self._cur_href = str(attr_map.get("href") or "")
+        elif tag in ("a", "div", "span") and ("result__snippet" in cls or "result-snippet" in cls):
+            self._in_snippet = True
+            self._cur_snippet = []
+
+    def handle_endtag(self, tag: str) -> None:
+        if self._in_title and tag == "a":
+            self._in_title = False
+            title_txt = "".join(self._cur_title).strip()
+            href = self._cur_href.strip()
+            if "uddg=" in href:
+                q_part = href.split("uddg=", 1)[1].split("&", 1)[0]
+                href = urllib.parse.unquote(q_part)
+            if title_txt and href.startswith("http"):
+                self.results.append({"title": title_txt[:80], "url": href, "snippet": ""})
+        elif self._in_snippet and tag in ("a", "div", "span"):
+            self._in_snippet = False
+            snip_txt = " ".join("".join(self._cur_snippet).split()).strip()
+            if snip_txt and self.results and not self.results[-1]["snippet"]:
+                self.results[-1]["snippet"] = snip_txt[:220]
+
+    def handle_data(self, data: str) -> None:
+        if self._in_title:
+            self._cur_title.append(data)
+        elif self._in_snippet:
+            self._cur_snippet.append(data)
+
+
+def search_web_articles_and_news(query: str, max_results: int = 5) -> list[dict[str, str]]:
+    yr = get_current_year()
+    scoped_q = query if str(yr) in query else f"{query} {yr}".strip()
+    headers = {
+        "User-Agent": BROWSER_UA,
+        "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+        "Accept-Language": "en-US,en;q=0.9",
+    }
+    results: list[dict[str, str]] = []
+    try:
+        resp = requests.post(
+            "https://html.duckduckgo.com/html/",
+            data={"q": scoped_q, "kl": "in-en"},
+            headers=headers,
+            timeout=6,
+        )
+        if resp.status_code == 200 and "anomaly-modal" not in resp.text.lower():
+            parser = _DDGParser()
+            parser.feed(resp.text)
+            for item in parser.results:
+                if "duckduckgo.com" in item["url"]:
+                    continue
+                results.append(item)
+                if len(results) >= max_results:
+                    return results
+    except Exception:
+        pass
+
+    if not results:
+        try:
+            ddg_json = requests.get(
+                "https://api.duckduckgo.com/",
+                params={"q": scoped_q, "format": "json", "no_html": "1", "skip_disambig": "1"},
+                headers={"User-Agent": BROWSER_UA},
+                timeout=5,
+            )
+            if ddg_json.status_code == 200:
+                payload = ddg_json.json()
+                if payload.get("AbstractText"):
+                    results.append({
+                        "title": str(payload.get("Heading") or scoped_q)[:80],
+                        "url": str(payload.get("AbstractURL") or "https://duckduckgo.com"),
+                        "snippet": str(payload.get("AbstractText"))[:220],
+                    })
+                for topic in (payload.get("RelatedTopics") or [])[:max_results]:
+                    if isinstance(topic, dict) and topic.get("Text"):
+                        results.append({
+                            "title": str(topic.get("Text"))[:65],
+                            "url": str(topic.get("FirstURL") or "https://duckduckgo.com"),
+                            "snippet": str(topic.get("Text"))[:200],
+                        })
+        except Exception:
+            pass
+
+    return results[:max_results]
 
 
 def load_profile() -> dict:
@@ -183,7 +322,42 @@ def _clean_image_query(q: str) -> str:
     return compact or text.strip() or "nature sunrise"
 
 
-def should_auto_detect_image(question: str, forced_image_mode: bool = False) -> bool:
+def is_code_request(question: str, code_mode: bool = False) -> bool:
+    if code_mode or (question or "").startswith("[Answer as a coding assistant]"):
+        return True
+    low = _strip_prefixes(question).lower()
+    code_words = [
+        "code", "program", "script", "function", "class", "algorithm",
+        "api", "endpoint", "route", "html", "css", "javascript", "js",
+        "typescript", "ts", "react", "python", "flask", "fastapi", "django",
+        "java", "c++", "cpp", "sql", "query", "regex", "json", "debug", "fix error"
+    ]
+    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in code_words)
+
+
+def is_datetime_query(question: str) -> bool:
+    low = _strip_prefixes(question).lower()
+    dt_words = ["date", "time", "today", "tomorrow", "yesterday", "now", "clock", "calendar"]
+    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in dt_words)
+
+
+def is_fresh_topic_query(question: str, web_search_mode: bool = False) -> bool:
+    if web_search_mode or (question or "").startswith("[Search the web]"):
+        return True
+    low = _strip_prefixes(question).lower()
+    fresh_words = [
+        "news", "article", "articles", "artics", "latest", "update", "updates",
+        "headline", "headlines", "current affairs", "breaking",
+        "sport", "sports", "cricket", "football", "soccer", "tennis",
+        "badminton", "hockey", "ipl", "world cup", "match", "score", "scores",
+        "standings", "ranking", "rankings", "tournament", "championship"
+    ]
+    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in fresh_words)
+
+
+def should_auto_detect_image(question: str, forced_image_mode: bool = False, code_mode: bool = False) -> bool:
+    if is_code_request(question, code_mode=code_mode) or is_datetime_query(question) or is_fresh_topic_query(question):
+        return False
     if forced_image_mode or question.startswith("[Search the web with images]"):
         return True
 
@@ -201,9 +375,10 @@ def should_auto_detect_image(question: str, forced_image_mode: bool = False) -> 
 
     non_img_hints = [
         "?", "what", "why", "how", "when", "where", "who", "explain", "define",
-        "code", "python", "java", "javascript", "html", "css", "sql", "error",
         "fever", "cough", "pain", "symptom", "disease", "headache", "infection",
-        "translate", "summarize", "summary", "write", "create", "build"
+        "translate", "summarize", "summary", "write", "create", "build", "project",
+        "date", "time", "today", "tomorrow", "now", "clock", "calendar",
+        "news", "article", "articles", "artics", "latest", "sport", "sports", "cricket", "football"
     ]
     if any(h in low for h in non_img_hints):
         return False
@@ -321,18 +496,29 @@ def search_web_images(query: str, exclude_urls: list[str] | None = None, limit: 
     return found[:limit]
 
 
-def call_groq_chat(messages_payload: list[dict], model: str = "llama-3.3-70b-versatile", temperature: float = 0.4) -> str:
+def call_groq_chat(messages_payload: list[dict], model: str = "openai/gpt-oss-120b", temperature: float = 0.4) -> str:
     api_key = get_groq_api_key()
     if not api_key:
-        return "⚠️ `GROQ_API_KEY` set చేయలేదు. Streamlit Cloud **Secrets** లో `GROQ_API_KEY = \"gsk_...\"` add చేయండి."
+        return "⚠️ `GROQ_API_KEY` set చేయలేదు. Local `.env` file లో లేదా Secrets లో `GROQ_API_KEY = \"gsk_...\"` add చేయండి."
 
     headers = {
         "Authorization": f"Bearer {api_key}",
         "Content-Type": "application/json",
     }
-    models_to_try = [model, "llama-3.1-8b-instant"]
-    last_err = ""
+    models_to_try = [
+        model,
+        "openai/gpt-oss-120b",
+        "openai/gpt-oss-20b",
+        "qwen/qwen3.8-27b",
+        "llama-3.3-70b-versatile",
+    ]
+    seen: list[str] = []
     for m in models_to_try:
+        if m and m not in seen:
+            seen.append(m)
+
+    last_err = ""
+    for m in seen:
         try:
             res = requests.post(
                 "https://api.groq.com/openai/v1/chat/completions",
@@ -385,15 +571,29 @@ def analyze_image_with_groq(img_bytes: bytes, mime_type: str, question: str) -> 
             ],
         }
     ]
-    return call_groq_chat(payload, model="meta-llama/llama-4-scout-17b-16e-instruct", temperature=0.4)
+    return call_groq_chat(payload, model="qwen/qwen3.8-27b", temperature=0.4)
 
 
-def run_local_chat(question: str, history: list[dict], forced_image_mode: bool = False, web_search_mode: bool = False) -> dict:
+def run_local_chat(
+    question: str,
+    history: list[dict],
+    forced_image_mode: bool = False,
+    web_search_mode: bool = False,
+    code_mode: bool = False,
+) -> dict:
+    yr = get_current_year()
+    ist_now = get_current_ist_str()
     q_low = question.lower()
-    is_disease = question.startswith("[Disease Prediction]") or any(
-        w in q_low for w in ["disease", "symptom", "fever", "cough", "headache", "pain", "infection"]
+    is_code = is_code_request(question, code_mode=code_mode)
+    is_dt = (not is_code) and is_datetime_query(question) and (not is_fresh_topic_query(question, web_search_mode=web_search_mode))
+    is_fresh = (not is_code) and is_fresh_topic_query(question, web_search_mode=web_search_mode)
+    is_disease = (not is_code) and (not is_dt) and (not is_fresh) and (
+        question.startswith("[Disease Prediction]")
+        or any(w in q_low for w in ["disease", "symptom", "fever", "cough", "headache", "pain", "infection"])
     )
-    is_img = not is_disease and should_auto_detect_image(question, forced_image_mode=forced_image_mode)
+    is_img = (not is_disease) and should_auto_detect_image(
+        question, forced_image_mode=forced_image_mode, code_mode=is_code
+    )
 
     if is_img:
         clean_q = _clean_image_query(question)
@@ -404,6 +604,41 @@ def run_local_chat(question: str, history: list[dict], forced_image_mode: bool =
             else f"No matching images found for **{clean_q}**. Try adding more specific words."
         )
         return {"answer": ans, "web_images": imgs}
+
+    if is_dt:
+        clean_q = _strip_prefixes(question)
+        sys_msg = (
+            f"You are QueryMind AI. Current Indian Standard Time (IST): {ist_now}. "
+            "Answer clearly using this exact IST date and time."
+        )
+        msgs = [
+            {"role": "system", "content": sys_msg},
+            {"role": "user", "content": f"{clean_q}\n\nCurrent IST: {ist_now}"},
+        ]
+        llm_ans = call_groq_chat(msgs, temperature=0.2)
+        if llm_ans.startswith(("⚠️", "Groq request failed")):
+            return {"answer": f"**Current Date & Time (IST):** {ist_now}", "web_images": []}
+        return {"answer": f"**Current Date & Time (IST):** {ist_now}\n\n{llm_ans}", "web_images": []}
+
+    if is_fresh:
+        clean_q = _strip_prefixes(question)
+        hits = search_web_articles_and_news(clean_q, max_results=5)
+        ctx = ""
+        if hits:
+            ctx = "\n\nWeb search results for " + str(yr) + ":\n" + "\n".join(
+                [f"- {h['title']}: {h['snippet']} ({h['url']})" for h in hits]
+            )
+        sys_msg = (
+            f"You are QueryMind AI. Current IST date & time: {ist_now} (Active Year: {yr}). "
+            f"Provide updated {yr} news, articles, and sports highlights using clean bullet points "
+            "based on the provided search results. Include source links when available."
+        )
+        msgs = [{"role": "system", "content": sys_msg}]
+        for h in history[-4:]:
+            if h.get("role") in ("user", "assistant") and h.get("content"):
+                msgs.append({"role": h["role"], "content": str(h["content"])[:1200]})
+        msgs.append({"role": "user", "content": f"{clean_q}{ctx}"})
+        return {"answer": call_groq_chat(msgs, temperature=0.35), "web_images": []}
 
     if is_disease:
         clean_q = question.replace("[Disease Prediction]", "").strip()
@@ -419,19 +654,24 @@ def run_local_chat(question: str, history: list[dict], forced_image_mode: bool =
         msgs.append({"role": "user", "content": clean_q})
         return {"answer": call_groq_chat(msgs, temperature=0.35), "web_images": []}
 
+    clean_q = _strip_prefixes(question)
     sys_msg = (
-        "You are QueryMind AI, a helpful, clear AI assistant. "
+        f"You are QueryMind AI, a helpful, clear AI assistant. Current IST: {ist_now} (Year: {yr}). "
         "Format responses cleanly using Markdown and code blocks where helpful."
     )
-    if web_search_mode:
-        sys_msg += " Provide structured key facts, verified details, and note when live external verification is needed."
+    if is_code:
+        sys_msg = (
+            "You are QueryMind AI, an expert software engineer. Generate clean, complete, "
+            "runnable project code inside fenced markdown code blocks (```language ... ```) "
+            "with clear structure and concise setup notes."
+        )
 
     msgs = [{"role": "system", "content": sys_msg}]
     for h in history[-6:]:
         if h.get("role") in ("user", "assistant") and h.get("content"):
             msgs.append({"role": h["role"], "content": str(h["content"])[:1500]})
-    msgs.append({"role": "user", "content": question})
-    return {"answer": call_groq_chat(msgs, temperature=0.4), "web_images": []}
+    msgs.append({"role": "user", "content": clean_q})
+    return {"answer": call_groq_chat(msgs, temperature=0.35 if is_code else 0.4), "web_images": []}
 
 
 def run_local_file_analysis(fname: str, raw_bytes: bytes, mime_t: str, question: str) -> dict:
@@ -830,10 +1070,10 @@ with st.sidebar:
         if st.button("⚙️", key="open_login_btn", help="Login / Switch User", use_container_width=True):
             show_login_dialog(active_user)
 
-st.markdown("""
+st.markdown(f"""
 <div class="hero-box">
     <div class="hero-title">🧠 QueryMind AI</div>
-    <div class="hero-sub">Auto-detect browser images by name or topic • Upload files (+) • Disease prediction • Text or 🎙️ voice</div>
+    <div class="hero-sub">Code generator • {get_current_year()} news, articles &amp; sports • Auto-detect images • Disease prediction • Text or 🎙️ voice</div>
 </div>
 """, unsafe_allow_html=True)
 
@@ -954,7 +1194,7 @@ with in_col:
     placeholder_txt = (
         f"📎 {uploaded_file.name} attached — ask a question or summarize..."
         if uploaded_file is not None
-        else "Type any name, topic, or question (auto-detects browser images)..."
+        else f"Ask for code, {get_current_year()} news/articles/sports, date/time, or question..."
     )
     user_input = st.text_input(
         "Ask",
@@ -1034,6 +1274,7 @@ if prompt:
                 mode_prefix = ""
                 forced_img = False
                 is_web_mode = selected_mode == "🌐 Deep Web & Image Search"
+                is_code_mode = selected_mode == "💻 Code & Reasoning Helper"
                 if prompt.startswith("[Disease Prediction]") or selected_mode == "🩺 Disease Prediction":
                     mode_prefix = "[Disease Prediction] "
                 elif selected_mode == "🎨 Find & Show Images":
@@ -1043,6 +1284,7 @@ if prompt:
                     history_payload,
                     forced_image_mode=forced_img,
                     web_search_mode=is_web_mode,
+                    code_mode=is_code_mode,
                 )
 
             current_session["messages"].append({

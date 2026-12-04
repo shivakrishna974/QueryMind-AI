@@ -73,6 +73,10 @@ def get_current_ist_str() -> str:
     return now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
 
 
+def get_current_year() -> int:
+    return datetime.now(IST).year
+
+
 def detect_language_mode(text: str) -> str:
     """Detect Telugu script, Telugu in Latin script (Tenglish), or English."""
     raw = (text or "").strip()
@@ -118,15 +122,27 @@ def is_code_request(text: str, selected_tool: str = "") -> bool:
     return any(re.search(rf"\b{re.escape(w)}\b", low) for w in code_words)
 
 
-def is_news_query(text: str, selected_tool: str = "") -> bool:
+def is_fresh_topic_query(text: str, selected_tool: str = "") -> bool:
+    """Detect news, articles, sports, scores, rankings, or current year updates."""
     if selected_tool == "Deep Web & Image Search":
         return True
     low = (text or "").lower()
-    news_words = [
-        "news", "article", "articles", "artics", "latest", "update",
-        "updates", "headline", "headlines", "current affairs", "breaking"
+    fresh_words = [
+        "news", "article", "articles", "artics", "latest", "update", "updates",
+        "headline", "headlines", "current affairs", "breaking", "today",
+        "sport", "sports", "cricket", "football", "soccer", "tennis",
+        "badminton", "hockey", "ipl", "world cup", "match", "score", "scores",
+        "standings", "ranking", "rankings", "tournament", "championship"
     ]
-    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in news_words)
+    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in fresh_words)
+
+
+def build_year_scoped_search_query(text: str) -> str:
+    yr = get_current_year()
+    clean = re.sub(r"\bartics\b", "articles", (text or "").strip(), flags=re.IGNORECASE)
+    if str(yr) not in clean:
+        return f"{clean} {yr}".strip()
+    return clean
 
 
 def is_astrology_query(text: str, selected_tool: str = "") -> bool:
@@ -277,7 +293,7 @@ class _DDGParser(HTMLParser):
             self._cur_snippet.append(data)
 
 
-def search_web(query: str, max_results: int = 4) -> list[dict[str, str]]:
+def search_web(query: str, max_results: int = 5) -> list[dict[str, str]]:
     headers = {
         "User-Agent": BROWSER_UA,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
@@ -528,7 +544,8 @@ def should_auto_detect_image(question: str, selected_tool: str = "") -> bool:
         "fever", "cough", "pain", "symptom", "disease", "headache", "infection",
         "translate", "summarize", "summary", "write", "create", "build",
         "date", "time", "today", "tomorrow", "now",
-        "news", "article", "articles", "artics", "latest", "update", "updates"
+        "news", "article", "articles", "artics", "latest", "update", "updates",
+        "sport", "sports", "cricket", "football", "match", "score", "scores"
     ]
     if any(h in low for h in non_img_hints):
         return False
@@ -671,9 +688,18 @@ def api_chat():
     if not q:
         return jsonify({"error": "Missing 'prompt'"}), 400
     sys_msg = (
-        f"You are QueryMind AI. Current IST date & time: {get_current_ist_str()}. "
-        f"{build_language_instruction(q)}"
+        f"You are QueryMind AI. Current IST date & time: {get_current_ist_str()} "
+        f"(Active Year: {get_current_year()}). {build_language_instruction(q)}"
     )
+    if is_fresh_topic_query(q):
+        hits = search_web(build_year_scoped_search_query(q), max_results=5)
+        if hits:
+            ctx = "\n".join([f"- {h['title']}: {h['snippet']} ({h['url']})" for h in hits])
+            q = f"{q}\n\nLatest {get_current_year()} web search results:\n{ctx}"
+        sys_msg += (
+            f" Prioritize information from {get_current_year()} based on the provided web results "
+            "and clearly state any date/time limits if live data is partial."
+        )
     ans, model_used = call_groq(sys_msg, q)
     return jsonify({"answer": ans, "model": model_used})
 
@@ -1252,7 +1278,7 @@ UI_TPL = """<!DOCTYPE html>
 
     <div class="hero-box">
       <div class="hero-title">🧠 QueryMind AI</div>
-      <div class="hero-sub">Code generator • Auto-detect browser images • Upload files (+) • Astrology &amp; disease prediction • Text or 🎙️ voice</div>
+      <div class="hero-sub">Code generator • Live year news, articles &amp; sports • Auto-detect browser images • Astrology &amp; disease prediction</div>
     </div>
 
     <div class="divider"></div>
@@ -1263,7 +1289,7 @@ UI_TPL = """<!DOCTYPE html>
       {% endif %}
       <div class="bot-bubble">
         <div class="bot-badge">🧠</div>
-        <div class="bot-content" id="answerBox">{{ (answer_html or "Hi! This is <b>QueryMind AI</b>. Ask for any code, name, topic, astrology query, date/time, or question — I'll auto-detect language &amp; images.") | safe }}</div>
+        <div class="bot-content" id="answerBox">{{ (answer_html or "Hi! This is <b>QueryMind AI</b>. Ask for code, latest news/articles/sports, astrology, or any question.") | safe }}</div>
       </div>
 
       {% if web_images %}
@@ -1314,7 +1340,7 @@ UI_TPL = """<!DOCTYPE html>
           class="pill-input"
           type="text"
           name="prompt"
-          placeholder="Ask for code, any name, topic, astrology query, or question..."
+          placeholder="Ask for code, news/articles/sports, astrology, or any question..."
           autocomplete="off"
         >
         <button type="button" class="mic-btn" onclick="startVoiceInput()" title="Voice input">🎙️</button>
@@ -1471,10 +1497,12 @@ def home():
                     else f"No matching images found for **{clean_q}**."
                 )
             else:
+                yr = get_current_year()
                 sys_prompt = (
-                    f"You are QueryMind AI. Current IST date & time: {get_current_ist_str()}. "
-                    f"{build_language_instruction(q)}"
+                    f"You are QueryMind AI. Current IST date & time: {get_current_ist_str()} "
+                    f"(Active Year: {yr}). {build_language_instruction(q)}"
                 )
+                effective_q = q
                 if is_code_request(q, selected_tool):
                     sys_prompt += (
                         " You are an expert software engineer. Generate clean, complete, runnable project code "
@@ -1482,22 +1510,26 @@ def home():
                     )
                 elif is_astrology_query(q, selected_tool):
                     sys_prompt += (
-                        " Act as QueryMind AI Astrology Guide. Provide insights on rashulu/zodiac, nakshatras, "
-                        "planetary influences, and traditional guidance clearly while noting that astrology is for general reflection."
+                        f" Act as QueryMind AI Astrology Guide for {yr}. Provide insights on rashulu/zodiac, "
+                        "nakshatras, planetary influences, and traditional guidance clearly while noting that "
+                        "astrology is for general reflection."
                     )
                 elif selected_tool == "Disease Prediction":
                     sys_prompt += (
                         " Act as QueryMind AI Health Assistant. List possible conditions in bullet points, "
                         "general self-care precautions, and urgent red-flag symptoms. Note that this is informational only."
                     )
-                elif is_news_query(q, selected_tool):
-                    web_hits = search_web(q, max_results=4)
+                elif is_fresh_topic_query(q, selected_tool):
+                    web_hits = search_web(build_year_scoped_search_query(q), max_results=5)
                     if web_hits:
-                        ctx = "\n".join([f"- {h['title']}: {h['snippet']}" for h in web_hits])
-                        q = f"{q}\n\nWeb search results:\n{ctx}"
-                    sys_prompt += " Summarize the key points clearly using bullet points instead of raw HTML tags."
+                        ctx = "\n".join([f"- {h['title']}: {h['snippet']} ({h['url']})" for h in web_hits])
+                        effective_q = f"{q}\n\nLatest {yr} web search results:\n{ctx}"
+                    sys_prompt += (
+                        f" Provide up-to-date {yr} information for news, articles, or sports based on the search results. "
+                        "Use clean bullet points and mention source links where available; do not claim inability to check current year topics."
+                    )
 
-                ans, model_used = call_groq(sys_prompt, q)
+                ans, model_used = call_groq(sys_prompt, effective_q)
                 answer = f"{ans}\n\n[Model: {model_used}]" if model_used else ans
 
     return render_template_string(
@@ -1527,7 +1559,11 @@ def new_chat():
 
 @app.route("/health")
 def health():
-    return jsonify({"status": "ok", "groq_configured": bool(get_groq_api_key())})
+    return jsonify({
+        "status": "ok",
+        "year": get_current_year(),
+        "groq_configured": bool(get_groq_api_key()),
+    })
 
 
 asgi_app = WsgiToAsgi(app) if WsgiToAsgi is not None else app
