@@ -16,11 +16,12 @@ from docx import Document as DocxDocument
 from pptx import Presentation
 from flask import Flask, request, jsonify, render_template_string, session, redirect, url_for
 
-app = Flask(__name__)
-from asgiref.wsgi import WsgiToAsgi
+try:
+    from asgiref.wsgi import WsgiToAsgi
+except ImportError:
+    WsgiToAsgi = None
 
-wsgi_app = app
-app = WsgiToAsgi(wsgi_app)
+app = Flask(__name__)
 app.secret_key = os.environ.get("FLASK_SECRET_KEY", "querymind-server-secret-2026")
 app.config["MAX_CONTENT_LENGTH"] = 15 * 1024 * 1024  # 15 MB upload limit
 
@@ -33,40 +34,38 @@ BROWSER_UA = (
 )
 
 
-def get_groq_api_key() -> str:
-    """Read GROQ_API_KEY from environment variable or local .streamlit/secrets.toml."""
-    env_key = (os.environ.get("GROQ_API_KEY") or "").strip()
-    if env_key:
-        return env_key
+def _read_env_value(key_name: str) -> str:
+    """Read a key from os.environ or local .env file (handles UTF-8 BOM & quotes)."""
+    env_val = (os.environ.get(key_name) or "").strip()
+    if env_val:
+        return env_val
+
+    base_dir = os.path.dirname(os.path.abspath(__file__))
+    env_path = os.path.join(base_dir, ".env")
     try:
-        secrets_path = os.path.join(".streamlit", "secrets.toml")
-        if os.path.exists(secrets_path):
-            with open(secrets_path, "r", encoding="utf-8") as f:
+        if os.path.exists(env_path):
+            with open(env_path, "r", encoding="utf-8-sig") as f:
                 for line in f:
-                    m = re.match(r'^\s*GROQ_API_KEY\s*=\s*["\']?([^"\'\r\n]+)["\']?\s*$', line)
-                    if m and m.group(1).strip():
-                        return m.group(1).strip()
+                    line = line.strip()
+                    if not line or line.startswith("#") or "=" not in line:
+                        continue
+                    k, v = line.split("=", 1)
+                    if k.strip() == key_name:
+                        clean_val = v.strip().strip('"').strip("'")
+                        if clean_val:
+                            os.environ[key_name] = clean_val
+                            return clean_val
     except Exception:
         pass
     return ""
+
+
+def get_groq_api_key() -> str:
+    return _read_env_value("GROQ_API_KEY")
 
 
 def get_unsplash_access_key() -> str:
-    """Read UNSPLASH_ACCESS_KEY from environment variable or local .streamlit/secrets.toml."""
-    env_key = (os.environ.get("UNSPLASH_ACCESS_KEY") or "").strip()
-    if env_key:
-        return env_key
-    try:
-        secrets_path = os.path.join(".streamlit", "secrets.toml")
-        if os.path.exists(secrets_path):
-            with open(secrets_path, "r", encoding="utf-8") as f:
-                for line in f:
-                    m = re.match(r'^\s*UNSPLASH_ACCESS_KEY\s*=\s*["\']?([^"\'\r\n]+)["\']?\s*$', line)
-                    if m and m.group(1).strip():
-                        return m.group(1).strip()
-    except Exception:
-        pass
-    return ""
+    return _read_env_value("UNSPLASH_ACCESS_KEY")
 
 
 def get_current_ist_str() -> str:
@@ -540,7 +539,7 @@ def should_auto_detect_image(question: str, selected_tool: str = "") -> bool:
 def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
     groq_key = get_groq_api_key()
     if not groq_key:
-        return "⚠️ `GROQ_API_KEY` set చేయలేదు. Render Environment Variables లో `GROQ_API_KEY` add చేయండి.", ""
+        return "⚠️ `GROQ_API_KEY` set చేయలేదు. మీ local `.env` file లో `GROQ_API_KEY=gsk_...` add చేయండి.", ""
 
     headers = {
         "Authorization": f"Bearer {groq_key}",
@@ -1530,6 +1529,8 @@ def new_chat():
 def health():
     return jsonify({"status": "ok", "groq_configured": bool(get_groq_api_key())})
 
+
+asgi_app = WsgiToAsgi(app) if WsgiToAsgi is not None else app
 
 if __name__ == "__main__":
     port = int(os.environ.get("PORT", 5000))
