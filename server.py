@@ -70,6 +70,53 @@ def get_current_ist_str() -> str:
     return now_ist.strftime("%A, %B %d, %Y at %I:%M %p IST")
 
 
+def detect_language_mode(text: str) -> str:
+    """Detect Telugu script, Telugu in Latin script (Tenglish), or English."""
+    raw = (text or "").strip()
+    if not raw:
+        return "en"
+    if any("\u0c00" <= ch <= "\u0c7f" for ch in raw):
+        return "te"
+
+    low = raw.lower()
+    tenglish_markers = {
+        "enti", "ela", "eppudu", "ekkada", "enduku", "cheppu", "cheyyi", "cheyali",
+        "undhi", "undi", "unnayi", "ravatledu", "vasthundi", "vasthunnayi", "pettu",
+        "pettali", "naku", "meeru", "maku", "ivala", "ivaala", "rep", "repu",
+        "jathakam", "rashi", "rashulu", "nakshatram", "grhalu", "panchangam",
+        "telugu", "namaskaram", "chaala", "chala", "baagundi", "bagundi"
+    }
+    tokens = set(re.findall(r"[a-z]+", low))
+    if len(tokens & tenglish_markers) >= 1:
+        return "te-latn"
+    return "en"
+
+
+def build_language_instruction(text: str) -> str:
+    lang = detect_language_mode(text)
+    if lang == "te":
+        return "Respond naturally in Telugu script."
+    if lang == "te-latn":
+        return "Respond naturally in Telugu written in Latin script (Tenglish), matching the user's style."
+    return "Respond clearly in English."
+
+
+def is_astrology_query(text: str, selected_tool: str = "") -> bool:
+    if selected_tool == "Astrology":
+        return True
+    low = (text or "").lower()
+    astro_words = [
+        "astrology", "horoscope", "zodiac", "rashi", "rashulu", "jathakam",
+        "kundli", "kundali", "nakshatra", "nakshatram", "panchangam", "planet",
+        "planets", "saturn", "jupiter", "rahu", "ketu", "mesha", "vrishabha",
+        "mithuna", "karkataka", "simha", "kanya", "tula", "vrischika",
+        "dhanu", "makara", "kumbha", "meena", "aries", "taurus", "gemini",
+        "cancer", "leo", "virgo", "libra", "scorpio", "sagittarius", "capricorn",
+        "aquarius", "pisces"
+    ]
+    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in astro_words)
+
+
 def format_inline_markdown(text: str) -> str:
     """Convert basic **bold** markdown safely into HTML."""
     escaped = re.sub(r"&", "&amp;", text or "")
@@ -233,7 +280,7 @@ def search_web(query: str, max_results: int = 4) -> list[dict[str, str]]:
 
 def _normalize_image_query(raw_query: str) -> str:
     stripped = re.sub(
-        r"\b(image|images|eimages|photo|photos|picture|pictures|wallpaper|wallpapers|pic|pics|show|me|please|find|search|for|more|another|next|different|new|some|with|in|of)\b",
+        r"\b(image|images|eimages|photo|photos|picture|pictures|wallpaper|wallpapers|pic|pics|show|me|please|find|search|for|more|another|next|different|new|some|with|in|of|kavali|ivvu|cheyyi|pettu)\b",
         " ",
         raw_query,
         flags=re.IGNORECASE,
@@ -241,7 +288,7 @@ def _normalize_image_query(raw_query: str) -> str:
     compact = re.sub(r"\s+", " ", stripped).strip()
     if compact.lower() == "good evening":
         return "good evening sunset sky"
-    return compact or "sunset nature"
+    return compact or "nature landscape"
 
 
 def _is_usable_image_url(url: str) -> bool:
@@ -251,51 +298,6 @@ def _is_usable_image_url(url: str) -> bool:
     if any(bad in low for bad in ["placeholder", "blank.gif", "1x1", "pixel", "sprite", "data:image", ".tif", ".tiff"]):
         return False
     return True
-
-
-def _search_unsplash_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
-    access_key = get_unsplash_access_key()
-    if not access_key:
-        return []
-    items: list[dict[str, str]] = []
-    page_num = random.randint(1, 3)
-    try:
-        resp = requests.get(
-            "https://api.unsplash.com/search/photos",
-            params={
-                "query": clean_q,
-                "page": str(page_num),
-                "per_page": str(max(limit, 6)),
-                "content_filter": "high",
-            },
-            headers={
-                "Authorization": f"Client-ID {access_key}",
-                "Accept-Version": "v1",
-                "User-Agent": "QueryMindAI/1.0",
-            },
-            timeout=7,
-        )
-        if resp.status_code == 200:
-            photos = (resp.json() or {}).get("results") or []
-            for idx, p in enumerate(photos):
-                if not isinstance(p, dict):
-                    continue
-                urls = p.get("urls") or {}
-                img_u = str(urls.get("regular") or urls.get("small") or urls.get("full") or "").strip()
-                if _is_usable_image_url(img_u):
-                    title_s = str(p.get("alt_description") or p.get("description") or f"{clean_q.title()} #{idx + 1}").strip()
-                    links = p.get("links") or {}
-                    items.append({
-                        "source": "Unsplash",
-                        "title": title_s[:70],
-                        "img_url": img_u,
-                        "page_url": str(links.get("html") or img_u),
-                    })
-                    if len(items) >= limit:
-                        break
-    except Exception:
-        pass
-    return items[:limit]
 
 
 def _search_ddg_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
@@ -323,7 +325,7 @@ def _search_ddg_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, s
                 if _is_usable_image_url(candidate) and candidate not in seen:
                     seen.add(candidate)
                     items.append({
-                        "source": "DuckDuckGo Browser",
+                        "source": "DuckDuckGo Web",
                         "title": str(r_item.get("title") or f"{clean_q.title()} #{len(items) + 1}")[:70],
                         "img_url": candidate,
                         "page_url": str(r_item.get("url") or candidate),
@@ -337,7 +339,7 @@ def _search_ddg_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, s
 
 def _search_openverse_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
-    page_num = random.randint(1, 3)
+    page_num = random.randint(1, 2)
     try:
         ov = requests.get(
             "https://api.openverse.org/v1/images/",
@@ -379,13 +381,58 @@ def _search_openverse_browser_images(clean_q: str, limit: int = 3) -> list[dict[
     return items[:limit]
 
 
+def _search_unsplash_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
+    access_key = get_unsplash_access_key()
+    if not access_key:
+        return []
+    items: list[dict[str, str]] = []
+    page_num = random.randint(1, 2)
+    try:
+        resp = requests.get(
+            "https://api.unsplash.com/search/photos",
+            params={
+                "query": clean_q,
+                "page": str(page_num),
+                "per_page": str(max(limit, 6)),
+                "content_filter": "high",
+            },
+            headers={
+                "Authorization": f"Client-ID {access_key}",
+                "Accept-Version": "v1",
+                "User-Agent": "QueryMindAI/1.0",
+            },
+            timeout=7,
+        )
+        if resp.status_code == 200:
+            photos = (resp.json() or {}).get("results") or []
+            for idx, p in enumerate(photos):
+                if not isinstance(p, dict):
+                    continue
+                urls = p.get("urls") or {}
+                img_u = str(urls.get("regular") or urls.get("small") or urls.get("full") or "").strip()
+                if _is_usable_image_url(img_u):
+                    title_s = str(p.get("alt_description") or p.get("description") or f"{clean_q.title()} #{idx + 1}").strip()
+                    links = p.get("links") or {}
+                    items.append({
+                        "source": "Unsplash Web",
+                        "title": title_s[:70],
+                        "img_url": img_u,
+                        "page_url": str(links.get("html") or img_u),
+                    })
+                    if len(items) >= limit:
+                        break
+    except Exception:
+        pass
+    return items[:limit]
+
+
 def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
     cap = min(max(1, limit), 3)
     term = _normalize_image_query(query)
     items: list[dict[str, str]] = []
     existing_urls: set[str] = set()
 
-    for fetcher in (_search_unsplash_images, _search_ddg_browser_images, _search_openverse_browser_images):
+    for fetcher in (_search_ddg_browser_images, _search_openverse_browser_images, _search_unsplash_images):
         if len(items) >= cap:
             break
         for it in fetcher(term, limit=cap - len(items)):
@@ -402,7 +449,9 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
 def should_auto_detect_image(question: str, selected_tool: str = "") -> bool:
     if selected_tool == "Find & Show Images":
         return True
-    if selected_tool in ("Disease Prediction", "Code & Reasoning Helper"):
+    if selected_tool in ("Disease Prediction", "Code & Reasoning Helper", "Astrology"):
+        return False
+    if is_astrology_query(question, selected_tool):
         return False
 
     raw = (question or "").strip()
@@ -419,7 +468,8 @@ def should_auto_detect_image(question: str, selected_tool: str = "") -> bool:
         "?", "what", "why", "how", "when", "where", "who", "explain", "define",
         "code", "python", "java", "javascript", "html", "css", "sql", "error",
         "fever", "cough", "pain", "symptom", "disease", "headache", "infection",
-        "translate", "summarize", "summary", "write", "create", "build"
+        "translate", "summarize", "summary", "write", "create", "build",
+        "date", "time", "today", "tomorrow", "now"
     ]
     if any(h in low for h in non_img_hints):
         return False
@@ -440,7 +490,7 @@ def call_groq(system_msg: str, user_msg: str) -> tuple[str, str]:
     candidates = [
         "openai/gpt-oss-120b",
         "openai/gpt-oss-20b",
-        "qwen/qwen3.6-27b",
+        "qwen/qwen3.8-27b",
     ]
     last_err = ""
     for model_name in candidates:
@@ -489,7 +539,7 @@ def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: st
         "Content-Type": "application/json",
     }
     vision_models = [
-        "qwen/qwen3.6-27b",
+        "qwen/qwen3.8-27b",
         "openai/gpt-oss-120b",
     ]
     for m in vision_models:
@@ -502,7 +552,7 @@ def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: st
                     "messages": [
                         {
                             "role": "system",
-                            "content": "You are QueryMind AI. Analyze the uploaded image clearly and provide concise bullet points.",
+                            "content": f"You are QueryMind AI. Analyze the uploaded image clearly. {build_language_instruction(user_prompt)}",
                         },
                         {
                             "role": "user",
@@ -527,7 +577,7 @@ def analyze_uploaded_image_with_groq(img_bytes: bytes, ext: str, user_prompt: st
             pass
 
     return call_groq(
-        "You are QueryMind AI. Explain what details the user can ask about their uploaded image.",
+        f"You are QueryMind AI. {build_language_instruction(user_prompt)}",
         f"Uploaded image ({ext}) with instruction: {user_prompt}",
     )
 
@@ -561,10 +611,11 @@ def api_chat():
     q = (payload.get("prompt") or "").strip()
     if not q:
         return jsonify({"error": "Missing 'prompt'"}), 400
-    ans, model_used = call_groq(
-        "You are QueryMind AI, a clear and helpful AI assistant.",
-        q,
+    sys_msg = (
+        f"You are QueryMind AI. Current IST date & time: {get_current_ist_str()}. "
+        f"{build_language_instruction(q)}"
     )
+    ans, model_used = call_groq(sys_msg, q)
     return jsonify({"answer": ans, "model": model_used})
 
 
@@ -1084,7 +1135,7 @@ UI_TPL = """<!DOCTYPE html>
   <main class="main">
     <div class="hero-box">
       <div class="hero-title">🧠 QueryMind AI</div>
-      <div class="hero-sub">Auto-detect browser images by name or topic • Upload files (+) • Disease prediction • Text or 🎙️ voice</div>
+      <div class="hero-sub">Auto-detect browser images by name or topic • Upload files (+) • Astrology &amp; disease prediction • Text or 🎙️ voice</div>
     </div>
 
     <div class="divider"></div>
@@ -1095,7 +1146,7 @@ UI_TPL = """<!DOCTYPE html>
       {% endif %}
       <div class="bot-bubble">
         <div class="bot-badge">🧠</div>
-        <div id="answerBox">{{ (answer_html or "Hi! This is <b>QueryMind AI</b>. Type any name, topic, or question — I'll auto-detect images and help you.") | safe }}</div>
+        <div id="answerBox">{{ (answer_html or "Hi! This is <b>QueryMind AI</b>. Type any name, topic, astrology query, date/time, or question — I'll auto-detect language &amp; images.") | safe }}</div>
       </div>
 
       {% if web_images %}
@@ -1128,7 +1179,7 @@ UI_TPL = """<!DOCTYPE html>
         <div>
           <div class="plus-sec-title">🛠️ Choose QueryMind AI Tool</div>
           <div class="tool-radio-list">
-            {% set tools = ["Auto (Smart AI)", "Disease Prediction", "Deep Web & Image Search", "Find & Show Images", "Code & Reasoning Helper"] %}
+            {% set tools = ["Auto (Smart AI)", "Astrology", "Disease Prediction", "Deep Web & Image Search", "Find & Show Images", "Code & Reasoning Helper"] %}
             {% for t in tools %}
             <label class="tool-radio-item">
               <input type="radio" name="selected_tool" value="{{ t }}" {% if selected_tool == t %}checked{% endif %}>
@@ -1146,7 +1197,7 @@ UI_TPL = """<!DOCTYPE html>
           class="pill-input"
           type="text"
           name="prompt"
-          placeholder="Type any name, topic, or question (auto-detects browser images)..."
+          placeholder="Type any name, topic, astrology query, or question (auto-detects language & images)..."
           autocomplete="off"
         >
         <button type="button" class="mic-btn" onclick="startVoiceInput()" title="Voice input">🎙️</button>
@@ -1202,7 +1253,7 @@ UI_TPL = """<!DOCTYPE html>
       const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
       if (!SR) { alert("Speech recognition is not supported in this browser."); return; }
       const rec = new SR();
-      rec.lang = "en-IN";
+      rec.lang = "te-IN";
       rec.onresult = (e) => {
         const transcript = e.results[0][0].transcript || "";
         fillPrompt(transcript);
@@ -1267,8 +1318,12 @@ def home():
                 uploaded.seek(0)
                 doc_text, meta = extract_document_text(uploaded, ext)
                 if doc_text:
+                    sys_doc = (
+                        f"You are QueryMind AI. Summarize and answer questions based on the document. "
+                        f"{build_language_instruction(q or doc_text)}"
+                    )
                     ans, model_used = call_groq(
-                        "You are QueryMind AI. Summarize and answer questions based on the document.",
+                        sys_doc,
                         f"File ({uploaded.filename}, {meta}):\n{doc_text}\n\nQuestion: {q or 'Summarize this document.'}",
                     )
                     answer = f"{ans}\n\n[Model: {model_used}]" if model_used else ans
@@ -1279,13 +1334,21 @@ def home():
                 web_images = search_sources_images(q, limit=3)
                 clean_q = _normalize_image_query(q)
                 answer = (
-                    f"Auto-detected browser image search for **{clean_q}**:"
+                    f"Browser image results for **{clean_q}**:"
                     if web_images
                     else f"No matching images found for **{clean_q}**."
                 )
             else:
-                sys_prompt = f"You are QueryMind AI. Current IST time: {get_current_ist_str()}."
-                if selected_tool == "Disease Prediction":
+                sys_prompt = (
+                    f"You are QueryMind AI. Current IST date & time: {get_current_ist_str()}. "
+                    f"{build_language_instruction(q)}"
+                )
+                if is_astrology_query(q, selected_tool):
+                    sys_prompt += (
+                        " Act as QueryMind AI Astrology Guide. Provide insights on rashulu/zodiac, nakshatras, "
+                        "planetary influences, and traditional guidance clearly while noting that astrology is for general reflection."
+                    )
+                elif selected_tool == "Disease Prediction":
                     sys_prompt += (
                         " Act as QueryMind AI Health Assistant. List possible conditions in bullet points, "
                         "general self-care precautions, and urgent red-flag symptoms. Note that this is informational only."
@@ -1293,6 +1356,10 @@ def home():
                 elif selected_tool == "Code & Reasoning Helper":
                     sys_prompt += " Act as a coding and reasoning assistant with clean structured explanations and code blocks."
                 elif selected_tool == "Deep Web & Image Search":
+                    web_hits = search_web(q, max_results=3)
+                    if web_hits:
+                        ctx = "\n".join([f"- {h['title']}: {h['snippet']}" for h in web_hits])
+                        q = f"{q}\n\nWeb snippets:\n{ctx}"
                     sys_prompt += " Provide structured, thorough key facts and verified details."
 
                 ans, model_used = call_groq(sys_prompt, q)
