@@ -2,13 +2,10 @@ import os
 import io
 import csv
 import uuid
-import html
 import random
 import base64
-import calendar
 import re
 import urllib.parse
-import urllib.request
 import xml.etree.ElementTree as ET
 from datetime import datetime, timezone, timedelta
 from html.parser import HTMLParser
@@ -36,16 +33,6 @@ BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
-
-_SERVER_IMG_CACHE: dict[str, bytes] = {}
-_YEAR_FESTIVAL_CACHE: dict[int, list[dict[str, str]]] = {}
-
-_CITY_COUNTRY_NOISE = {
-    "singapore", "london", "paris", "tokyo", "dubai", "york", "america",
-    "usa", "uk", "india", "china", "japan", "germany", "france", "italy",
-    "spain", "canada", "australia", "russia", "brazil", "chateau", "street",
-    "bus", "city", "country", "town", "urban", "downtown", "building"
-}
 
 
 def _read_env_value(key_name: str) -> str:
@@ -89,17 +76,6 @@ def get_current_ist_str() -> str:
 
 def get_current_year() -> int:
     return datetime.now(IST).year
-
-
-def extract_target_year(text: str) -> int:
-    """Extract requested 4-digit year (e.g. 2026, 2027, 2028) or fall back to current IST year."""
-    m = re.search(r"\b(20\d{2})\b", text or "")
-    if m:
-        try:
-            return int(m.group(1))
-        except ValueError:
-            pass
-    return get_current_year()
 
 
 def detect_language_mode(text: str) -> str:
@@ -147,19 +123,6 @@ def is_code_request(text: str, selected_tool: str = "") -> bool:
     return any(re.search(rf"\b{re.escape(w)}\b", low) for w in code_words)
 
 
-def is_calendar_festival_query(text: str, selected_tool: str = "") -> bool:
-    if selected_tool == "Calendar & Festivals":
-        return True
-    low = (text or "").lower()
-    cal_words = [
-        "calendar", "calender", "festival", "festivals", "panduga", "pandugalu",
-        "holiday", "holidays", "panchangam", "sankranti", "ugadi", "dasara",
-        "dussehra", "diwali", "deepavali", "shivaratri", "vinayaka", "chavithi",
-        "ram navami", "holi", "christmas", "eid"
-    ]
-    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in cal_words)
-
-
 def is_fresh_topic_query(text: str, selected_tool: str = "") -> bool:
     """Detect news, articles, sports, scores, rankings, or current year updates."""
     if selected_tool == "Deep Web & Image Search":
@@ -176,8 +139,8 @@ def is_fresh_topic_query(text: str, selected_tool: str = "") -> bool:
     return any(re.search(rf"\b{re.escape(w)}\b", low) for w in fresh_words)
 
 
-def build_year_scoped_search_query(text: str, year: int | None = None) -> str:
-    yr = year or extract_target_year(text)
+def build_year_scoped_search_query(text: str) -> str:
+    yr = get_current_year()
     clean = re.sub(r"\bartics\b", "articles", (text or "").strip(), flags=re.IGNORECASE)
     if str(yr) not in clean:
         return f"{clean} {yr}".strip()
@@ -333,7 +296,7 @@ class _DDGParser(HTMLParser):
 
 
 def _search_google_news_rss(query: str, max_results: int = 5) -> list[dict[str, str]]:
-    """Fetch fresh news/sports/article/festival headlines via Google News RSS."""
+    """Fetch fresh news/sports/article headlines via Google News RSS."""
     items: list[dict[str, str]] = []
     try:
         rss_url = (
@@ -354,7 +317,7 @@ def _search_google_news_rss(query: str, max_results: int = 5) -> list[dict[str, 
                     items.append({
                         "title": title[:110],
                         "url": link,
-                        "snippet": " • ".join(snippet_parts) or "Latest update",
+                        "snippet": " • ".join(snippet_parts) or "Latest news update",
                     })
     except Exception:
         pass
@@ -369,11 +332,13 @@ def search_web(query: str, max_results: int = 5) -> list[dict[str, str]]:
     }
     results: list[dict[str, str]] = []
 
+    # 1. Google News RSS for fresh current-year headlines, articles & sports
     for rss_hit in _search_google_news_rss(query, max_results=max_results):
         results.append(rss_hit)
         if len(results) >= max_results:
             return results
 
+    # 2. DuckDuckGo HTML fallback
     try:
         resp = requests.post(
             "https://html.duckduckgo.com/html/",
@@ -393,6 +358,7 @@ def search_web(query: str, max_results: int = 5) -> list[dict[str, str]]:
     except requests.RequestException:
         pass
 
+    # 3. DuckDuckGo Instant Answer JSON fallback
     if not results:
         try:
             ddg_json = requests.get(
@@ -422,30 +388,6 @@ def search_web(query: str, max_results: int = 5) -> list[dict[str, str]]:
     return results[:max_results]
 
 
-def fetch_year_festivals_live(year: int) -> list[dict[str, str]]:
-    """Dynamically fetch Indian & Telugu festivals and calendar holidays for any year."""
-    if year in _YEAR_FESTIVAL_CACHE:
-        return _YEAR_FESTIVAL_CACHE[year]
-
-    hits = search_web(f"Indian Telugu festivals holidays calendar {year}", max_results=6)
-    cleaned: list[dict[str, str]] = []
-    for h in hits:
-        title = (h.get("title") or "").strip()
-        snippet = (h.get("snippet") or "").strip()
-        url = (h.get("url") or "").strip()
-        if title:
-            cleaned.append({
-                "title": title[:110],
-                "snippet": snippet[:200],
-                "url": url,
-            })
-
-    if len(_YEAR_FESTIVAL_CACHE) > 30:
-        _YEAR_FESTIVAL_CACHE.clear()
-    _YEAR_FESTIVAL_CACHE[year] = cleaned
-    return cleaned
-
-
 def _normalize_image_query(raw_query: str) -> str:
     fixed = re.sub(r"\bartics\b", "articles", raw_query, flags=re.IGNORECASE)
     fixed = re.sub(r"\bimaages\b", "images", fixed, flags=re.IGNORECASE)
@@ -458,13 +400,9 @@ def _normalize_image_query(raw_query: str) -> str:
         flags=re.IGNORECASE,
     )
     compact = re.sub(r"\s+", " ", stripped).strip()
-    if not compact:
-        return "nature scenery aesthetic"
     if compact.lower() == "good evening":
         return "good evening sunset sky"
-    if compact.lower() == "afternoon":
-        return "warm afternoon sunlight nature sky"
-    return f"{compact} nature scenery"
+    return compact or "nature landscape"
 
 
 def _is_usable_image_url(url: str) -> bool:
@@ -476,118 +414,15 @@ def _is_usable_image_url(url: str) -> bool:
     return True
 
 
-def fetch_image_bytes_server(url: str) -> bytes | None:
-    """Verify image URL downloads actual image bytes (no Streamlit dependency)."""
-    if not _is_usable_image_url(url):
-        return None
-    if url in _SERVER_IMG_CACHE:
-        return _SERVER_IMG_CACHE[url]
-    try:
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": BROWSER_UA,
-                "Accept": "image/avif,image/webp,image/apng,image/*,*/*;q=0.8",
-                "Referer": "https://www.bing.com/",
-            },
-        )
-        with urllib.request.urlopen(req, timeout=7) as resp:
-            ctype = (resp.headers.get("Content-Type") or "").lower()
-            if ctype and "image" not in ctype and "octet-stream" not in ctype:
-                return None
-            data = resp.read()
-            if data and len(data) > 500:
-                if len(_SERVER_IMG_CACHE) > 200:
-                    _SERVER_IMG_CACHE.clear()
-                _SERVER_IMG_CACHE[url] = data
-                return data
-    except Exception:
-        pass
-    return None
-
-
-def _score_and_pick_images(candidates: list[dict[str, str]], clean_q: str, limit: int = 3) -> list[dict[str, str]]:
-    """Prefer subject-matching images and penalize city/country street/landmark photos."""
-    q_words = [
-        w.lower() for w in re.findall(r"[a-z0-9]+", clean_q.lower())
-        if len(w) > 1 and w.lower() not in {"nature", "scenery", "aesthetic", "warm", "sunlight"}
-    ]
-    scored: list[tuple[int, float, dict[str, str]]] = []
-    seen_urls: set[str] = set()
-
-    for item in candidates:
-        u = (item.get("img_url") or "").strip()
-        if not u or u in seen_urls or not _is_usable_image_url(u):
-            continue
-        seen_urls.add(u)
-        title_clean = str(item.get("title") or "").strip()
-        hay = f"{title_clean} {u}".lower()
-        tokens = set(re.findall(r"[a-z0-9]+", hay))
-
-        word_hits = sum(1 for w in q_words if w in hay)
-        place_penalty = -3 if (tokens & _CITY_COUNTRY_NOISE) else 0
-        final_score = word_hits + place_penalty
-
-        cleaned_item = dict(item)
-        if tokens & _CITY_COUNTRY_NOISE:
-            subject_label = " ".join(q_words) if q_words else clean_q
-            cleaned_item["title"] = f"{subject_label.title()} #{len(scored) + 1}"[:70]
-
-        scored.append((final_score, random.random(), cleaned_item))
-
-    scored.sort(key=lambda x: (x[0], x[1]), reverse=True)
-
-    picked: list[dict[str, str]] = []
-    for _, _, item in scored:
-        if fetch_image_bytes_server(item["img_url"]) is not None:
-            picked.append(item)
-            if len(picked) >= limit:
-                break
-    return picked
-
-
-def _search_bing_server_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
-    raw_candidates: list[dict[str, str]] = []
-    try:
-        resp = requests.get(
-            "https://www.bing.com/images/search",
-            params={"q": clean_q, "form": "HDRSC2", "first": "1", "adlt": "moderate"},
-            headers={
-                "User-Agent": BROWSER_UA,
-                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-                "Accept-Language": "en-IN,en;q=0.9",
-            },
-            timeout=8,
-        )
-        if resp.status_code == 200:
-            raw_html = html.unescape(resp.text)
-            murls = re.findall(r'"murl":"(https?://[^"]+)"', raw_html)
-            turls = re.findall(r'"turl":"(https?://[^"]+)"', raw_html)
-            for idx, m_url in enumerate(murls[:12]):
-                chosen = m_url if _is_usable_image_url(m_url) else (
-                    turls[idx] if idx < len(turls) and _is_usable_image_url(turls[idx]) else ""
-                )
-                if chosen:
-                    raw_candidates.append({
-                        "source": "Bing Web",
-                        "title": f"{clean_q.title()} #{len(raw_candidates) + 1}"[:70],
-                        "img_url": chosen,
-                        "page_url": chosen,
-                    })
-    except Exception:
-        pass
-    return _score_and_pick_images(raw_candidates, clean_q, limit=limit)
-
-
 def _search_ddg_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
-    raw_candidates: list[dict[str, str]] = []
+    items: list[dict[str, str]] = []
     try:
         sess = requests.Session()
         sess.headers.update({"User-Agent": BROWSER_UA, "Referer": "https://duckduckgo.com/"})
         tok_res = sess.post("https://duckduckgo.com/", data={"q": clean_q}, timeout=7)
         m = re.search(r'vqd=["\']([^"\']+)["\']', tok_res.text)
         if not m:
-            return []
+            return items
         vqd = m.group(1)
         img_res = sess.get(
             "https://duckduckgo.com/i.js",
@@ -596,32 +431,36 @@ def _search_ddg_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, s
         )
         if img_res.status_code == 200:
             results = (img_res.json() or {}).get("results") or []
-            for r_item in results[:12]:
+            seen: set[str] = set()
+            for r_item in results:
                 if not isinstance(r_item, dict):
                     continue
                 candidate = str(r_item.get("image") or r_item.get("thumbnail") or "").strip()
-                if _is_usable_image_url(candidate):
-                    raw_candidates.append({
+                if _is_usable_image_url(candidate) and candidate not in seen:
+                    seen.add(candidate)
+                    items.append({
                         "source": "DuckDuckGo Web",
-                        "title": str(r_item.get("title") or f"{clean_q.title()} #{len(raw_candidates) + 1}")[:70],
+                        "title": str(r_item.get("title") or f"{clean_q.title()} #{len(items) + 1}")[:70],
                         "img_url": candidate,
                         "page_url": str(r_item.get("url") or candidate),
                     })
+                    if len(items) >= limit:
+                        break
     except Exception:
         pass
-    return _score_and_pick_images(raw_candidates, clean_q, limit=limit)
+    return items[:limit]
 
 
 def _search_openverse_browser_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
-    raw_candidates: list[dict[str, str]] = []
-    page_num = random.randint(1, 3)
+    items: list[dict[str, str]] = []
+    page_num = random.randint(1, 2)
     try:
         ov = requests.get(
             "https://api.openverse.org/v1/images/",
             params={
                 "q": clean_q,
                 "page": str(page_num),
-                "page_size": "15",
+                "page_size": "12",
                 "mature": "false",
             },
             headers={"User-Agent": "QueryMindAI/1.0"},
@@ -629,21 +468,31 @@ def _search_openverse_browser_images(clean_q: str, limit: int = 3) -> list[dict[
         )
         if ov.status_code == 200:
             results = (ov.json() or {}).get("results") or []
+            q_words = [w.lower() for w in clean_q.split() if len(w) > 2]
+            scored = []
             for o_item in results:
                 if not isinstance(o_item, dict):
                     continue
                 img_u = str(o_item.get("url") or o_item.get("thumbnail") or "").strip()
                 title_s = str(o_item.get("title") or "").strip()
-                if _is_usable_image_url(img_u):
-                    raw_candidates.append({
-                        "source": "Openverse Web",
-                        "title": (title_s or f"{clean_q.title()} #{len(raw_candidates) + 1}")[:70],
-                        "img_url": img_u,
-                        "page_url": str(o_item.get("foreign_landing_url") or img_u),
-                    })
+                if not _is_usable_image_url(img_u):
+                    continue
+                haystack = (title_s + " " + img_u).lower()
+                score = sum(1 for kw in q_words if kw in haystack)
+                scored.append((score, img_u, title_s, str(o_item.get("foreign_landing_url") or img_u)))
+            scored.sort(key=lambda x: x[0], reverse=True)
+            for sc, img_u, title_s, page_u in scored:
+                items.append({
+                    "source": "Openverse Web",
+                    "title": (title_s or f"{clean_q.title()} #{len(items) + 1}")[:70],
+                    "img_url": img_u,
+                    "page_url": page_u,
+                })
+                if len(items) >= limit:
+                    break
     except Exception:
         pass
-    return _score_and_pick_images(raw_candidates, clean_q, limit=limit)
+    return items[:limit]
 
 
 def _search_unsplash_images(clean_q: str, limit: int = 3) -> list[dict[str, str]]:
@@ -697,7 +546,7 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
     existing_urls: set[str] = set()
 
-    for fetcher in (_search_ddg_browser_images, _search_openverse_browser_images, _search_bing_server_images, _search_unsplash_images):
+    for fetcher in (_search_ddg_browser_images, _search_openverse_browser_images, _search_unsplash_images):
         if len(items) >= cap:
             break
         for it in fetcher(term, limit=cap - len(items)):
@@ -714,14 +563,9 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
 def should_auto_detect_image(question: str, selected_tool: str = "") -> bool:
     if selected_tool == "Find & Show Images":
         return True
-    if selected_tool in ("Disease Prediction", "Code & Reasoning Helper", "Astrology", "Calendar & Festivals"):
+    if selected_tool in ("Disease Prediction", "Code & Reasoning Helper", "Astrology"):
         return False
-    if (
-        is_code_request(question, selected_tool)
-        or is_astrology_query(question, selected_tool)
-        or is_calendar_festival_query(question, selected_tool)
-        or is_fresh_topic_query(question, selected_tool)
-    ):
+    if is_code_request(question, selected_tool) or is_astrology_query(question, selected_tool) or is_fresh_topic_query(question, selected_tool):
         return False
 
     raw = (question or "").strip()
@@ -874,40 +718,27 @@ def api_image_post():
     return jsonify({"query": _normalize_image_query(q), "images": imgs, "urls": urls})
 
 
-@app.route("/api/festivals", methods=["GET"])
-def api_festivals():
-    yr = extract_target_year(request.args.get("year") or "")
-    festivals = fetch_year_festivals_live(yr)
-    return jsonify({"year": yr, "festivals": festivals})
-
-
 @app.route("/api/chat", methods=["POST"])
 def api_chat():
     payload = request.get_json(silent=True) or {}
     q = (payload.get("prompt") or "").strip()
     if not q:
         return jsonify({"error": "Missing 'prompt'"}), 400
-    target_yr = extract_target_year(q)
+    yr = get_current_year()
     sys_msg = (
         f"You are QueryMind AI. Current IST date & time: {get_current_ist_str()} "
-        f"(Current Year: {get_current_year()}, Target Year: {target_yr}). "
-        f"{build_language_instruction(q)} Never ask the user to paste search results or URLs."
+        f"(Active Year: {yr}). {build_language_instruction(q)} "
+        "Never ask the user to paste search results or URLs."
     )
     effective_q = q
-    if is_calendar_festival_query(q):
-        f_hits = fetch_year_festivals_live(target_yr)
-        if f_hits:
-            ctx = "\n".join([f"- {h['title']}: {h['snippet']} ({h['url']})" for h in f_hits])
-            effective_q = f"{q}\n\n{target_yr} Calendar & Festivals search results:\n{ctx}"
-        sys_msg += f" Provide clear {target_yr} festival and calendar details in bullet points."
-    elif is_fresh_topic_query(q):
-        hits = search_web(build_year_scoped_search_query(q, target_yr), max_results=5)
+    if is_fresh_topic_query(q):
+        hits = search_web(build_year_scoped_search_query(q), max_results=5)
         if hits:
             ctx = "\n".join([f"- {h['title']}: {h['snippet']} ({h['url']})" for h in hits])
-            effective_q = f"{q}\n\nLatest {target_yr} live search results:\n{ctx}"
+            effective_q = f"{q}\n\nLatest {yr} live search results:\n{ctx}"
         else:
-            effective_q = f"{q} (Answer directly with the latest {target_yr} updates without asking for links.)"
-        sys_msg += f" Summarize the {target_yr} updates directly in clean bullet points."
+            effective_q = f"{q} (Answer directly with the latest {yr} updates without asking for links.)"
+        sys_msg += f" Summarize the {yr} updates directly in clean bullet points."
     ans, model_used = call_groq(sys_msg, effective_q)
     return jsonify({"answer": ans, "model": model_used})
 
@@ -1091,9 +922,7 @@ UI_TPL = """<!DOCTYPE html>
     display: flex;
     align-items: center;
     justify-content: space-between;
-    gap: 10px;
     margin-bottom: 12px;
-    flex-wrap: wrap;
   }
   .sb-toggle-btn {
     display: inline-flex;
@@ -1349,80 +1178,6 @@ UI_TPL = """<!DOCTYPE html>
     gap: 10px;
   }
 
-  /* Dynamic Calendar & Festivals Panel */
-  .cal-panel {
-    display: none;
-    border: 1px solid #cbd5e1;
-    border-radius: 16px;
-    background: #ffffff;
-    padding: 16px 18px;
-    margin-bottom: 16px;
-    box-shadow: 0 6px 20px rgba(15, 23, 42, 0.08);
-  }
-  .cal-panel.open { display: block; }
-  .cal-header {
-    display: flex;
-    align-items: center;
-    justify-content: space-between;
-    gap: 10px;
-    margin-bottom: 12px;
-    flex-wrap: wrap;
-  }
-  .cal-controls { display: flex; align-items: center; gap: 8px; }
-  .cal-select {
-    padding: 6px 10px;
-    border-radius: 8px;
-    border: 1px solid #cbd5e1;
-    background: #f8fafc;
-    font-size: 13px;
-    font-weight: 600;
-    color: #0f172a;
-  }
-  .cal-grid {
-    display: grid;
-    grid-template-columns: repeat(7, minmax(0, 1fr));
-    gap: 6px;
-    text-align: center;
-  }
-  .cal-dow {
-    font-size: 11px;
-    font-weight: 700;
-    color: #64748b;
-    padding: 4px 0;
-  }
-  .cal-day {
-    padding: 8px 4px;
-    border-radius: 10px;
-    border: 1px solid #e2e8f0;
-    background: #f8fafc;
-    font-size: 12px;
-    font-weight: 600;
-    color: #1e293b;
-    cursor: pointer;
-  }
-  .cal-day:hover { background: #e8eefc; border-color: #3b82f6; }
-  .cal-day.today { background: #2563eb; color: #ffffff; border-color: #1d4ed8; }
-  .cal-day.empty { border: none; background: transparent; cursor: default; }
-  .fest-live-box {
-    margin-top: 12px;
-    padding-top: 12px;
-    border-top: 1px solid #e2e8f0;
-    font-size: 12px;
-    color: #334155;
-  }
-  .fest-chip-row { display: flex; gap: 8px; flex-wrap: wrap; margin-top: 8px; }
-  .fest-chip {
-    padding: 6px 11px;
-    border-radius: 999px;
-    border: 1px solid #bfdbfe;
-    background: #eff6ff;
-    color: #1d4ed8;
-    font-size: 12px;
-    font-weight: 600;
-    cursor: pointer;
-  }
-  .fest-chip:hover { background: #dbeafe; }
-
   .composer-form {
     display: flex;
     align-items: center;
@@ -1558,43 +1313,11 @@ UI_TPL = """<!DOCTYPE html>
   <main class="main">
     <div class="topbar">
       <button type="button" class="sb-toggle-btn" onclick="toggleSidebar()" title="Open/Close Sidebar">☰ Sidebar</button>
-      <button type="button" class="sb-toggle-btn" onclick="toggleCalendarPanel()" title="Any-Year Calendar & Live Festivals">📅 Calendar &amp; Festivals</button>
-    </div>
-
-    <div id="calendarPanel" class="cal-panel">
-      <div class="cal-header">
-        <strong id="calHeading" style="font-size:14px;color:#0f172a;">Dynamic Calendar &amp; Festivals</strong>
-        <div class="cal-controls">
-          <select id="calMonth" class="cal-select" onchange="renderDynamicCalendar()">
-            <option value="0">January</option><option value="1">February</option>
-            <option value="2">March</option><option value="3">April</option>
-            <option value="4">May</option><option value="5">June</option>
-            <option value="6">July</option><option value="7">August</option>
-            <option value="8">September</option><option value="9">October</option>
-            <option value="10">November</option><option value="11">December</option>
-          </select>
-          <input id="calYear" class="cal-select" type="number" min="2020" max="2099" value="{{ active_year }}" style="width:86px;" onchange="renderDynamicCalendar(); loadYearFestivalsLive();">
-          <button type="button" class="sb-toggle-btn" onclick="loadYearFestivalsLive()">🔄 Fetch Year</button>
-        </div>
-      </div>
-
-      <div class="cal-grid" id="calGrid"></div>
-
-      <div class="fest-live-box">
-        <div id="festLiveSummary">Select any date or ask for festivals of any year.</div>
-        <div class="fest-chip-row">
-          <button type="button" class="fest-chip" onclick="askYearFestivals('festivals')">🎉 Current Year Festivals</button>
-          <button type="button" class="fest-chip" onclick="askNextYearFestivals()">📆 Next Year Festivals</button>
-          <button type="button" class="fest-chip" onclick="askFestivalPrompt('Ugadi festival')">🌸 Ugadi</button>
-          <button type="button" class="fest-chip" onclick="askFestivalPrompt('Makar Sankranti festival')">🌾 Sankranti</button>
-          <button type="button" class="fest-chip" onclick="askFestivalPrompt('Diwali festival')">🪔 Diwali</button>
-        </div>
-      </div>
     </div>
 
     <div class="hero-box">
       <div class="hero-title">🧠 QueryMind AI</div>
-      <div class="hero-sub">Code generator • Live year news, articles &amp; sports • Any-year calendar &amp; festivals • Subject images</div>
+      <div class="hero-sub">Code generator • Live year news, articles &amp; sports • Auto-detect browser images • Astrology &amp; disease prediction</div>
     </div>
 
     <div class="divider"></div>
@@ -1605,7 +1328,7 @@ UI_TPL = """<!DOCTYPE html>
       {% endif %}
       <div class="bot-bubble">
         <div class="bot-badge">🧠</div>
-        <div class="bot-content" id="answerBox">{{ (answer_html or "Hi! This is <b>QueryMind AI</b>. Ask for code, latest news/articles/sports, any-year festivals/calendar, or any question.") | safe }}</div>
+        <div class="bot-content" id="answerBox">{{ (answer_html or "Hi! This is <b>QueryMind AI</b>. Ask for code, latest news/articles/sports, astrology, or any question.") | safe }}</div>
       </div>
 
       {% if web_images %}
@@ -1638,7 +1361,7 @@ UI_TPL = """<!DOCTYPE html>
         <div>
           <div class="plus-sec-title">🛠️ Choose QueryMind AI Tool</div>
           <div class="tool-radio-list">
-            {% set tools = ["Auto (Smart AI)", "Calendar & Festivals", "Astrology", "Disease Prediction", "Deep Web & Image Search", "Find & Show Images", "Code & Reasoning Helper"] %}
+            {% set tools = ["Auto (Smart AI)", "Astrology", "Disease Prediction", "Deep Web & Image Search", "Find & Show Images", "Code & Reasoning Helper"] %}
             {% for t in tools %}
             <label class="tool-radio-item">
               <input type="radio" name="selected_tool" value="{{ t }}" {% if selected_tool == t %}checked{% endif %}>
@@ -1656,7 +1379,7 @@ UI_TPL = """<!DOCTYPE html>
           class="pill-input"
           type="text"
           name="prompt"
-          placeholder="Ask for code, news/articles/sports, any-year festivals/calendar, or any question..."
+          placeholder="Ask for code, news/articles/sports, astrology, or any question..."
           autocomplete="off"
         >
         <button type="button" class="mic-btn" onclick="startVoiceInput()" title="Voice input">🎙️</button>
@@ -1679,8 +1402,6 @@ UI_TPL = """<!DOCTYPE html>
   </div>
 
   <script>
-    const MONTH_NAMES = ["January","February","March","April","May","June","July","August","September","October","November","December"];
-
     function isMobileView() { return window.innerWidth <= 768; }
     function toggleSidebar(forceState) {
       const sb = document.getElementById("leftSidebar");
@@ -1694,80 +1415,6 @@ UI_TPL = """<!DOCTYPE html>
         const shouldCollapse = typeof forceState === "boolean" ? !forceState : !sb.classList.contains("collapsed");
         sb.classList.toggle("collapsed", shouldCollapse);
       }
-    }
-    function toggleCalendarPanel() {
-      const panel = document.getElementById("calendarPanel");
-      if (!panel) return;
-      panel.classList.toggle("open");
-      if (panel.classList.contains("open")) {
-        const now = new Date();
-        const mSel = document.getElementById("calMonth");
-        const yInp = document.getElementById("calYear");
-        if (mSel && !mSel.dataset.init) { mSel.value = String(now.getMonth()); mSel.dataset.init = "1"; }
-        if (yInp && !yInp.dataset.init) { yInp.value = String(now.getFullYear()); yInp.dataset.init = "1"; }
-        renderDynamicCalendar();
-        loadYearFestivalsLive();
-      }
-    }
-    function renderDynamicCalendar() {
-      const mSel = document.getElementById("calMonth");
-      const yInp = document.getElementById("calYear");
-      const grid = document.getElementById("calGrid");
-      const heading = document.getElementById("calHeading");
-      if (!mSel || !yInp || !grid) return;
-
-      const mIdx = parseInt(mSel.value || "0", 10);
-      const yr = parseInt(yInp.value || String(new Date().getFullYear()), 10);
-      if (heading) heading.innerText = `${MONTH_NAMES[mIdx]} ${yr} — Calendar & Festivals`;
-
-      const firstDay = new Date(yr, mIdx, 1).getDay();
-      const totalDays = new Date(yr, mIdx + 1, 0).getDate();
-      const today = new Date();
-
-      let htmlCells = ["Sun","Mon","Tue","Wed","Thu","Fri","Sat"].map(d => `<div class="cal-dow">${d}</div>`).join("");
-      for (let i = 0; i < firstDay; i++) {
-        htmlCells += `<div class="cal-day empty"></div>`;
-      }
-      for (let day = 1; day <= totalDays; day++) {
-        const isToday = day === today.getDate() && mIdx === today.getMonth() && yr === today.getFullYear();
-        const dateLabel = `${MONTH_NAMES[mIdx]} ${day}, ${yr}`;
-        htmlCells += `<button type="button" class="cal-day ${isToday ? "today" : ""}" onclick="fillPrompt('Festivals and holidays on ${dateLabel}')">${day}</button>`;
-      }
-      grid.innerHTML = htmlCells;
-    }
-    async function loadYearFestivalsLive() {
-      const yInp = document.getElementById("calYear");
-      const box = document.getElementById("festLiveSummary");
-      if (!yInp || !box) return;
-      const yr = parseInt(yInp.value || String(new Date().getFullYear()), 10);
-      box.innerText = `Fetching ${yr} festivals & calendar updates...`;
-      try {
-        const res = await fetch(`/api/festivals?year=${yr}`);
-        const data = await res.json();
-        const items = data.festivals || [];
-        if (!items.length) {
-          box.innerText = `Tap any festival button below to get ${yr} festival dates & details.`;
-          return;
-        }
-        box.innerHTML = `<strong>${yr} Highlights:</strong> ` + items.slice(0, 3).map(it => it.title).join(" • ");
-      } catch (e) {
-        box.innerText = `Tap any button below to fetch ${yr} festival details.`;
-      }
-    }
-    function askYearFestivals(base) {
-      const yInp = document.getElementById("calYear");
-      const yr = yInp ? yInp.value : String(new Date().getFullYear());
-      fillPrompt(`${base} ${yr}`);
-    }
-    function askNextYearFestivals() {
-      const yInp = document.getElementById("calYear");
-      const baseYr = yInp ? parseInt(yInp.value, 10) : new Date().getFullYear();
-      fillPrompt(`festivals calendar ${baseYr + 1}`);
-    }
-    function askFestivalPrompt(festName) {
-      const yInp = document.getElementById("calYear");
-      const yr = yInp ? yInp.value : String(new Date().getFullYear());
-      fillPrompt(`${festName} ${yr} date and significance`);
     }
     function fillPrompt(txt) {
       const el = document.getElementById("promptInput");
@@ -1830,7 +1477,6 @@ def home():
     answer = ""
     web_images: list[dict[str, str]] = []
     selected_tool = session.get("selected_tool") or "Auto (Smart AI)"
-    active_year = get_current_year()
 
     if "recent_chats" not in session or not isinstance(session["recent_chats"], list):
         session["recent_chats"] = [
@@ -1890,11 +1536,11 @@ def home():
                     else f"No matching images found for **{clean_q}**."
                 )
             else:
-                target_yr = extract_target_year(q)
+                yr = get_current_year()
                 sys_prompt = (
                     f"You are QueryMind AI. Current IST date & time: {get_current_ist_str()} "
-                    f"(Current Year: {active_year}, Target Year: {target_yr}). "
-                    f"{build_language_instruction(q)} Always answer directly; never ask the user to paste search results or URLs."
+                    f"(Active Year: {yr}). {build_language_instruction(q)} "
+                    "Always answer directly; never ask the user to paste search results or URLs."
                 )
                 effective_q = q
                 if is_code_request(q, selected_tool):
@@ -1902,23 +1548,9 @@ def home():
                         " You are an expert software engineer. Generate clean, complete, runnable project code "
                         "inside fenced markdown code blocks (```language ... ```) with brief, clear setup notes."
                     )
-                elif is_calendar_festival_query(q, selected_tool):
-                    f_hits = fetch_year_festivals_live(target_yr)
-                    if f_hits:
-                        ctx = "\n".join([f"- {h['title']}: {h['snippet']} ({h['url']})" for h in f_hits])
-                        effective_q = f"{q}\n\n{target_yr} Calendar & Festivals live search results:\n{ctx}"
-                    else:
-                        effective_q = (
-                            f"{q}\n\nProvide {target_yr} calendar and festival information directly in concise bullet points "
-                            "without asking the user to supply links or search results."
-                        )
-                    sys_prompt += (
-                        f" Provide {target_yr} festival dates, Telugu/Indian festival highlights, and calendar details "
-                        "directly in clean bullet points."
-                    )
                 elif is_astrology_query(q, selected_tool):
                     sys_prompt += (
-                        f" Act as QueryMind AI Astrology Guide for {target_yr}. Provide insights on rashulu/zodiac, "
+                        f" Act as QueryMind AI Astrology Guide for {yr}. Provide insights on rashulu/zodiac, "
                         "nakshatras, planetary influences, and traditional guidance clearly while noting that "
                         "astrology is for general reflection."
                     )
@@ -1928,17 +1560,17 @@ def home():
                         "general self-care precautions, and urgent red-flag symptoms. Note that this is informational only."
                     )
                 elif is_fresh_topic_query(q, selected_tool):
-                    web_hits = search_web(build_year_scoped_search_query(q, target_yr), max_results=5)
+                    web_hits = search_web(build_year_scoped_search_query(q), max_results=5)
                     if web_hits:
                         ctx = "\n".join([f"- {h['title']}: {h['snippet']} ({h['url']})" for h in web_hits])
-                        effective_q = f"{q}\n\nLatest {target_yr} live search results:\n{ctx}"
+                        effective_q = f"{q}\n\nLatest {yr} live search results:\n{ctx}"
                     else:
                         effective_q = (
-                            f"{q}\n\nProvide a direct, well-structured {target_yr} summary in concise bullet points "
+                            f"{q}\n\nProvide a direct, well-structured {yr} summary in concise bullet points "
                             "without asking the user to supply links or search results."
                         )
                     sys_prompt += (
-                        f" Provide up-to-date {target_yr} information for news, articles, or sports directly in clean bullet points."
+                        f" Provide up-to-date {yr} information for news, articles, or sports directly in clean bullet points."
                     )
 
                 ans, model_used = call_groq(sys_prompt, effective_q)
@@ -1950,7 +1582,6 @@ def home():
         answer_html=format_response_html(answer),
         web_images=web_images,
         selected_tool=selected_tool,
-        active_year=active_year,
     )
 
 
