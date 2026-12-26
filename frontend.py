@@ -29,7 +29,14 @@ except ImportError:
     HAS_PYPDF = False
 
 IST = timezone(timedelta(hours=5, minutes=30))
-_YEAR_FESTIVAL_CACHE: dict[int, list[dict[str, str]]] = {}
+_YEAR_FESTIVAL_CACHE: dict[tuple[int, str], tuple[float, list[dict[str, str]]]] = {}
+FESTIVAL_CACHE_TTL_SEC = 6 * 3600  # 6 hours
+
+FESTIVAL_NO_GUESS_RULE = (
+    " Use ONLY dates explicitly present in the provided search results. "
+    "If a festival's exact date or tithi is not confirmed in the results, mark it as "
+    "'Verify official Panchang / AP & Telangana Gazette' instead of guessing."
+)
 
 
 def get_current_ist_str() -> str:
@@ -287,28 +294,62 @@ def search_web_articles_and_news(query: str, max_results: int = 5, year: int | N
     return results[:max_results]
 
 
-def fetch_year_festivals_live(year: int) -> list[dict[str, str]]:
-    """Dynamically fetch Indian & Telugu festivals and calendar holidays for any year."""
-    if year in _YEAR_FESTIVAL_CACHE:
-        return _YEAR_FESTIVAL_CACHE[year]
+def fetch_year_festivals_live(year: int, region: str = "telugu") -> list[dict[str, str]]:
+    """Fetch festival/holiday listings with TTL, noise filtering, and no caching of empty/bad results."""
+    yr = int(year)
+    cache_key = (yr, (region or "telugu").strip().lower())
+    now_ts = datetime.now(timezone.utc).timestamp()
 
-    hits = search_web_articles_and_news(f"Indian Telugu festivals holidays calendar {year}", max_results=6, year=year)
-    cleaned: list[dict[str, str]] = []
-    for h in hits:
-        title = (h.get("title") or "").strip()
-        snippet = (h.get("snippet") or "").strip()
-        url = (h.get("url") or "").strip()
-        if title:
-            cleaned.append({
+    cached = _YEAR_FESTIVAL_CACHE.get(cache_key)
+    if cached and (now_ts - cached[0]) < FESTIVAL_CACHE_TTL_SEC:
+        return cached[1]
+
+    queries = [
+        f"Telugu festivals calendar {yr} dates",
+        f"Andhra Pradesh Telangana government holidays {yr}",
+        f"Hindu festivals {yr} drikpanchang",
+    ]
+
+    collected: list[dict[str, str]] = []
+    seen_titles: set[str] = set()
+
+    for q in queries:
+        hits = search_web_articles_and_news(q, max_results=4, year=yr)
+        for h in hits:
+            title = (h.get("title") or "").strip()
+            snippet = (h.get("snippet") or "").strip()
+            url = (h.get("url") or "").strip()
+            norm_t = re.sub(r"\W+", "", title.lower())
+            if not title or norm_t in seen_titles:
+                continue
+
+            hay = f"{title} {snippet}".lower()
+            has_topic = any(
+                k in hay
+                for k in (
+                    "festival", "holiday", "panchang", "ugadi", "sankranti",
+                    "pongal", "dasara", "dussehra", "diwali", "deepavali",
+                    "shivaratri", "vinayaka", "holi", "ram navami", "gazette",
+                )
+            )
+            if str(yr) not in hay and not has_topic:
+                continue
+
+            seen_titles.add(norm_t)
+            collected.append({
                 "title": title[:110],
-                "snippet": snippet[:200],
+                "snippet": snippet[:220],
                 "url": url,
             })
+        if len(collected) >= 6:
+            break
 
-    if len(_YEAR_FESTIVAL_CACHE) > 30:
-        _YEAR_FESTIVAL_CACHE.clear()
-    _YEAR_FESTIVAL_CACHE[year] = cleaned
-    return cleaned
+    if collected:
+        if len(_YEAR_FESTIVAL_CACHE) > 40:
+            _YEAR_FESTIVAL_CACHE.clear()
+        _YEAR_FESTIVAL_CACHE[cache_key] = (now_ts, collected[:6])
+
+    return collected[:6]
 
 
 def load_profile() -> dict:
@@ -440,17 +481,27 @@ def _strip_prefixes(q: str) -> str:
             text = text[len(p):].strip()
     return text
 
-
 def _clean_image_query(q: str) -> str:
     text = _strip_prefixes(q)
+    fixed = re.sub(r"\bartics\b", "articles", text, flags=re.IGNORECASE)
+    fixed = re.sub(r"\bimaages\b", "images", fixed, flags=re.IGNORECASE)
+    fixed = re.sub(r"\bsun\s+raise\b", "sunrise", fixed, flags=re.IGNORECASE)
+
     cleaned = re.sub(
-        r"\b(image|images|photo|photos|picture|pictures|wallpaper|wallpapers|pic|pics|eimages|show|me|please|find|search|for)\b",
+        r"\b(image|images|eimages|imaages|photo|photos|picture|pictures|wallpaper|wallpapers|pic|pics|show|me|please|find|search|for|more|ivvu|kavali)\b",
         " ",
-        text,
+        fixed,
         flags=re.IGNORECASE,
     )
-    compact = re.sub(r"\s+", " ", cleaned).strip()
-    return compact or text.strip() or "nature sunrise"
+    compact = re.sub(r"\s+", " ", cleaned).strip().lower()
+
+    if not compact:
+        return "nature sunrise"
+    if compact in ("greeting", "greetings", "good morning", "morning greeting"):
+        return "good morning sunrise flowers nature"
+    if compact in ("good evening", "evening greeting"):
+        return "good evening sunset sky nature"
+    return compact
 
 
 def is_code_request(question: str, code_mode: bool = False) -> bool:
@@ -779,22 +830,27 @@ def run_local_chat(
     if is_cal:
         clean_q = _strip_prefixes(question)
         f_hits = fetch_year_festivals_live(target_yr)
-        ctx = ""
         if f_hits:
             ctx = f"\n\n{target_yr} Calendar & Festivals search results:\n" + "\n".join(
                 [f"- {h['title']}: {h['snippet']} ({h['url']})" for h in f_hits]
             )
+            user_prompt_cal = f"{clean_q}{ctx}"
+        else:
+            user_prompt_cal = (
+                f"{clean_q}\n\nNo verified {target_yr} festival date table was returned in live search. "
+                "Do NOT guess exact dates; list the festivals and mark dates as 'Verify official Panchang / Gazette'."
+            )
         sys_msg = (
             f"You are QueryMind AI. Current IST date & time: {ist_now} "
             f"(Current Year: {cur_yr}, Target Year: {target_yr}). {lang_rule} "
-            f"Provide {target_yr} festival dates, Telugu/Indian festival highlights, and calendar info "
-            "directly in concise bullet points. Never ask the user to paste search results or URLs."
+            f"Provide {target_yr} festival highlights and calendar info in concise bullet points. "
+            "Never ask the user to paste search results or URLs." + FESTIVAL_NO_GUESS_RULE
         )
         msgs = [{"role": "system", "content": sys_msg}]
         for h in history[-4:]:
             if h.get("role") in ("user", "assistant") and h.get("content"):
                 msgs.append({"role": h["role"], "content": str(h["content"])[:1200]})
-        msgs.append({"role": "user", "content": f"{clean_q}{ctx}"})
+        msgs.append({"role": "user", "content": user_prompt_cal})
         return {"answer": call_groq_chat(msgs, temperature=0.35), "web_images": []}
 
     if is_fresh:

@@ -487,10 +487,14 @@ def _normalize_image_query(raw_query: str) -> str:
         fixed,
         flags=re.IGNORECASE,
     )
-    compact = re.sub(r"\s+", " ", stripped).strip()
-    if compact.lower() == "good evening":
+    compact = re.sub(r"\s+", " ", stripped).strip().lower()
+    if not compact:
+        return "nature landscape"
+    if compact == "good evening":
         return "good evening sunset sky"
-    return compact or "nature landscape"
+    if compact in ("greeting", "greetings", "good morning", "morning greeting"):
+        return "good morning sunrise flowers nature"
+    return compact
 
 
 def _is_usable_image_url(url: str) -> bool:
