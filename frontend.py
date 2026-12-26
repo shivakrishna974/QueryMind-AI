@@ -6,6 +6,7 @@ import uuid
 import html
 import base64
 import hashlib
+import calendar
 import re
 import urllib.parse
 import urllib.request
@@ -28,6 +29,7 @@ except ImportError:
     HAS_PYPDF = False
 
 IST = timezone(timedelta(hours=5, minutes=30))
+_YEAR_FESTIVAL_CACHE: dict[int, list[dict[str, str]]] = {}
 
 
 def get_current_ist_str() -> str:
@@ -37,6 +39,76 @@ def get_current_ist_str() -> str:
 
 def get_current_year() -> int:
     return datetime.now(IST).year
+
+
+def extract_target_year(text: str) -> int:
+    """Extract requested 4-digit year (e.g. 2026, 2027, 2028) or fall back to current IST year."""
+    m = re.search(r"\b(20\d{2})\b", text or "")
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            pass
+    return get_current_year()
+
+
+def get_default_greeting() -> list[dict]:
+    """Always generate greeting with the live IST year (auto-updates to 2027, 2028, etc.)."""
+    yr = get_current_year()
+    return [
+        {
+            "role": "assistant",
+            "content": (
+                f"Hi! This is **QueryMind AI**. Ask for code, latest **{yr} news/articles/sports**, "
+                "any-year calendar/festivals, or any question in English, Telugu, Tenglish, or Hindi — "
+                "I'll auto-detect your language and images."
+            ),
+        }
+    ]
+
+
+def detect_language_mode(text: str) -> str:
+    """Auto-detect Telugu script, Tenglish, Hindi/Devanagari, Tamil, Kannada, or English."""
+    raw = (text or "").strip()
+    if not raw:
+        return "en"
+    if any("\u0c00" <= ch <= "\u0c7f" for ch in raw):
+        return "te"
+    if any("\u0900" <= ch <= "\u097f" for ch in raw):
+        return "hi"
+    if any("\u0b80" <= ch <= "\u0bff" for ch in raw):
+        return "ta"
+    if any("\u0c80" <= ch <= "\u0cff" for ch in raw):
+        return "kn"
+
+    low = raw.lower()
+    tenglish_markers = {
+        "enti", "ela", "eppudu", "ekkada", "enduku", "cheppu", "cheyyi", "cheyali",
+        "undhi", "undi", "unnayi", "ravatledu", "vasthundi", "vasthunnayi", "pettu",
+        "pettali", "naku", "meeru", "maku", "ivala", "ivaala", "rep", "repu",
+        "jathakam", "rashi", "rashulu", "nakshatram", "grhalu", "panchangam",
+        "telugu", "namaskaram", "chaala", "chala", "baagundi", "bagundi", "ivvu",
+        "kavali", "avuthundaa", "avuthundi", "cheyi", "mama", "mawa", "panduga", "pandugalu"
+    }
+    tokens = set(re.findall(r"[a-z]+", low))
+    if len(tokens & tenglish_markers) >= 1:
+        return "te-latn"
+    return "en"
+
+
+def build_language_instruction(text: str) -> str:
+    lang = detect_language_mode(text)
+    if lang == "te":
+        return "Respond naturally in Telugu script (keep programming code and technical terms clear)."
+    if lang == "te-latn":
+        return "Respond naturally in Telugu written in Latin script (Tenglish), matching the user's style (keep code clean and runnable)."
+    if lang == "hi":
+        return "Respond naturally in Hindi (Devanagari script), keeping code and technical terms clear."
+    if lang == "ta":
+        return "Respond naturally in Tamil script, keeping code and technical terms clear."
+    if lang == "kn":
+        return "Respond naturally in Kannada script, keeping code and technical terms clear."
+    return "Respond clearly in English."
 
 
 def get_groq_api_key() -> str:
@@ -72,15 +144,6 @@ def get_groq_api_key() -> str:
 
 SESSIONS_FILE = "chat_sessions.json"
 PROFILE_FILE = "user_profile.json"
-DEFAULT_GREETING = [
-    {
-        "role": "assistant",
-        "content": (
-            f"Hi! This is **QueryMind AI**. Ask for code, latest **{get_current_year()} news/articles/sports**, "
-            "or any question — I'll auto-detect images and help you."
-        )
-    }
-]
 
 BROWSER_UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) "
@@ -153,15 +216,15 @@ def _search_google_news_rss(query: str, max_results: int = 5) -> list[dict[str, 
                     items.append({
                         "title": title[:110],
                         "url": link,
-                        "snippet": " • ".join(snippet_parts) or "Latest news update",
+                        "snippet": " • ".join(snippet_parts) or "Latest update",
                     })
     except Exception:
         pass
     return items[:max_results]
 
 
-def search_web_articles_and_news(query: str, max_results: int = 5) -> list[dict[str, str]]:
-    yr = get_current_year()
+def search_web_articles_and_news(query: str, max_results: int = 5, year: int | None = None) -> list[dict[str, str]]:
+    yr = year or extract_target_year(query)
     clean_q = re.sub(r"\bartics\b", "articles", query, flags=re.IGNORECASE).strip()
     scoped_q = clean_q if str(yr) in clean_q else f"{clean_q} {yr}".strip()
     headers = {
@@ -171,13 +234,11 @@ def search_web_articles_and_news(query: str, max_results: int = 5) -> list[dict[
     }
     results: list[dict[str, str]] = []
 
-    # 1. Google News RSS for fresh current-year news/sports/articles
     for rss_hit in _search_google_news_rss(scoped_q, max_results=max_results):
         results.append(rss_hit)
         if len(results) >= max_results:
             return results
 
-    # 2. DuckDuckGo HTML fallback
     try:
         resp = requests.post(
             "https://html.duckduckgo.com/html/",
@@ -197,7 +258,6 @@ def search_web_articles_and_news(query: str, max_results: int = 5) -> list[dict[
     except Exception:
         pass
 
-    # 3. DuckDuckGo JSON fallback
     if not results:
         try:
             ddg_json = requests.get(
@@ -225,6 +285,30 @@ def search_web_articles_and_news(query: str, max_results: int = 5) -> list[dict[
             pass
 
     return results[:max_results]
+
+
+def fetch_year_festivals_live(year: int) -> list[dict[str, str]]:
+    """Dynamically fetch Indian & Telugu festivals and calendar holidays for any year."""
+    if year in _YEAR_FESTIVAL_CACHE:
+        return _YEAR_FESTIVAL_CACHE[year]
+
+    hits = search_web_articles_and_news(f"Indian Telugu festivals holidays calendar {year}", max_results=6, year=year)
+    cleaned: list[dict[str, str]] = []
+    for h in hits:
+        title = (h.get("title") or "").strip()
+        snippet = (h.get("snippet") or "").strip()
+        url = (h.get("url") or "").strip()
+        if title:
+            cleaned.append({
+                "title": title[:110],
+                "snippet": snippet[:200],
+                "url": url,
+            })
+
+    if len(_YEAR_FESTIVAL_CACHE) > 30:
+        _YEAR_FESTIVAL_CACHE.clear()
+    _YEAR_FESTIVAL_CACHE[year] = cleaned
+    return cleaned
 
 
 def load_profile() -> dict:
@@ -265,7 +349,7 @@ def load_sessions() -> dict:
         except Exception:
             pass
     first_id = str(uuid.uuid4())[:8]
-    return {first_id: {"title": "New Chat", "messages": DEFAULT_GREETING.copy()}}
+    return {first_id: {"title": "New Chat", "messages": get_default_greeting()}}
 
 
 def save_sessions(sessions: dict):
@@ -325,8 +409,16 @@ def text_to_speech_bytes(text: str) -> bytes | None:
     if not HAS_GTTS:
         return None
     clean_text = text.replace("**", "").replace("*", "").replace("#", "").replace("`", "")
-    is_telugu = any("\u0c00" <= ch <= "\u0c7f" for ch in clean_text)
-    lang = "te" if is_telugu else "en"
+    if any("\u0c00" <= ch <= "\u0c7f" for ch in clean_text):
+        lang = "te"
+    elif any("\u0900" <= ch <= "\u097f" for ch in clean_text):
+        lang = "hi"
+    elif any("\u0b80" <= ch <= "\u0bff" for ch in clean_text):
+        lang = "ta"
+    elif any("\u0c80" <= ch <= "\u0cff" for ch in clean_text):
+        lang = "kn"
+    else:
+        lang = "en"
     tts = gTTS(text=clean_text[:800], lang=lang, slow=False)
     buf = io.BytesIO()
     tts.write_to_fp(buf)
@@ -374,9 +466,20 @@ def is_code_request(question: str, code_mode: bool = False) -> bool:
     return any(re.search(rf"\b{re.escape(w)}\b", low) for w in code_words)
 
 
+def is_calendar_festival_query(question: str) -> bool:
+    low = _strip_prefixes(question).lower()
+    cal_words = [
+        "calendar", "calender", "festival", "festivals", "panduga", "pandugalu",
+        "holiday", "holidays", "panchangam", "sankranti", "ugadi", "dasara",
+        "dussehra", "diwali", "deepavali", "shivaratri", "vinayaka", "chavithi",
+        "ram navami", "holi", "christmas", "eid"
+    ]
+    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in cal_words)
+
+
 def is_datetime_query(question: str) -> bool:
     low = _strip_prefixes(question).lower()
-    dt_words = ["date", "time", "today", "tomorrow", "yesterday", "now", "clock", "calendar"]
+    dt_words = ["date", "time", "today", "tomorrow", "yesterday", "now", "clock"]
     return any(re.search(rf"\b{re.escape(w)}\b", low) for w in dt_words)
 
 
@@ -396,7 +499,12 @@ def is_fresh_topic_query(question: str, web_search_mode: bool = False) -> bool:
 
 
 def should_auto_detect_image(question: str, forced_image_mode: bool = False, code_mode: bool = False) -> bool:
-    if is_code_request(question, code_mode=code_mode) or is_datetime_query(question) or is_fresh_topic_query(question):
+    if (
+        is_code_request(question, code_mode=code_mode)
+        or is_datetime_query(question)
+        or is_calendar_festival_query(question)
+        or is_fresh_topic_query(question)
+    ):
         return False
     if forced_image_mode or question.startswith("[Search the web with images]"):
         return True
@@ -604,12 +712,16 @@ def analyze_image_with_groq(img_bytes: bytes, mime_type: str, question: str) -> 
     data_url = f"data:{mime_type};base64,{b64_img}"
     payload = [
         {
+            "role": "system",
+            "content": f"You are QueryMind AI. Analyze the uploaded image clearly. {build_language_instruction(question)}",
+        },
+        {
             "role": "user",
             "content": [
                 {"type": "text", "text": question},
                 {"type": "image_url", "image_url": {"url": data_url}},
             ],
-        }
+        },
     ]
     return call_groq_chat(payload, model="qwen/qwen3.8-27b", temperature=0.4)
 
@@ -621,13 +733,17 @@ def run_local_chat(
     web_search_mode: bool = False,
     code_mode: bool = False,
 ) -> dict:
-    yr = get_current_year()
+    cur_yr = get_current_year()
+    target_yr = extract_target_year(question)
     ist_now = get_current_ist_str()
     q_low = question.lower()
+    lang_rule = build_language_instruction(question)
+
     is_code = is_code_request(question, code_mode=code_mode)
-    is_dt = (not is_code) and is_datetime_query(question) and (not is_fresh_topic_query(question, web_search_mode=web_search_mode))
-    is_fresh = (not is_code) and is_fresh_topic_query(question, web_search_mode=web_search_mode)
-    is_disease = (not is_code) and (not is_dt) and (not is_fresh) and (
+    is_cal = (not is_code) and is_calendar_festival_query(question)
+    is_dt = (not is_code) and (not is_cal) and is_datetime_query(question) and (not is_fresh_topic_query(question, web_search_mode=web_search_mode))
+    is_fresh = (not is_code) and (not is_cal) and is_fresh_topic_query(question, web_search_mode=web_search_mode)
+    is_disease = (not is_code) and (not is_dt) and (not is_cal) and (not is_fresh) and (
         question.startswith("[Disease Prediction]")
         or any(w in q_low for w in ["disease", "symptom", "fever", "cough", "headache", "pain", "infection"])
     )
@@ -649,7 +765,7 @@ def run_local_chat(
         clean_q = _strip_prefixes(question)
         sys_msg = (
             f"You are QueryMind AI. Current Indian Standard Time (IST): {ist_now}. "
-            "Answer clearly using this exact IST date and time."
+            f"{lang_rule} Answer clearly using this exact IST date and time."
         )
         msgs = [
             {"role": "system", "content": sys_msg},
@@ -660,22 +776,43 @@ def run_local_chat(
             return {"answer": f"**Current Date & Time (IST):** {ist_now}", "web_images": []}
         return {"answer": f"**Current Date & Time (IST):** {ist_now}\n\n{llm_ans}", "web_images": []}
 
+    if is_cal:
+        clean_q = _strip_prefixes(question)
+        f_hits = fetch_year_festivals_live(target_yr)
+        ctx = ""
+        if f_hits:
+            ctx = f"\n\n{target_yr} Calendar & Festivals search results:\n" + "\n".join(
+                [f"- {h['title']}: {h['snippet']} ({h['url']})" for h in f_hits]
+            )
+        sys_msg = (
+            f"You are QueryMind AI. Current IST date & time: {ist_now} "
+            f"(Current Year: {cur_yr}, Target Year: {target_yr}). {lang_rule} "
+            f"Provide {target_yr} festival dates, Telugu/Indian festival highlights, and calendar info "
+            "directly in concise bullet points. Never ask the user to paste search results or URLs."
+        )
+        msgs = [{"role": "system", "content": sys_msg}]
+        for h in history[-4:]:
+            if h.get("role") in ("user", "assistant") and h.get("content"):
+                msgs.append({"role": h["role"], "content": str(h["content"])[:1200]})
+        msgs.append({"role": "user", "content": f"{clean_q}{ctx}"})
+        return {"answer": call_groq_chat(msgs, temperature=0.35), "web_images": []}
+
     if is_fresh:
         clean_q = _strip_prefixes(question)
-        hits = search_web_articles_and_news(clean_q, max_results=5)
+        hits = search_web_articles_and_news(clean_q, max_results=5, year=target_yr)
         if hits:
-            ctx = "\n\nLatest " + str(yr) + " live search results:\n" + "\n".join(
+            ctx = f"\n\nLatest {target_yr} live search results:\n" + "\n".join(
                 [f"- {h['title']}: {h['snippet']} ({h['url']})" for h in hits]
             )
             user_prompt_final = f"{clean_q}{ctx}"
         else:
             user_prompt_final = (
-                f"{clean_q}\n\nProvide the latest {yr} updates directly in concise bullet points "
+                f"{clean_q}\n\nProvide the latest {target_yr} updates directly in concise bullet points "
                 "without asking the user to paste links or search results."
             )
         sys_msg = (
-            f"You are QueryMind AI. Current IST date & time: {ist_now} (Active Year: {yr}). "
-            f"Provide updated {yr} news, articles, and sports highlights directly in concise bullet points. "
+            f"You are QueryMind AI. Current IST date & time: {ist_now} (Target Year: {target_yr}). "
+            f"{lang_rule} Provide updated {target_yr} news, articles, and sports highlights directly in concise bullet points. "
             "Never ask the user to paste search results or URLs."
         )
         msgs = [{"role": "system", "content": sys_msg}]
@@ -688,7 +825,7 @@ def run_local_chat(
     if is_disease:
         clean_q = question.replace("[Disease Prediction]", "").strip()
         sys_msg = (
-            "You are QueryMind AI Health Assistant. List possible conditions in clear bullet points, "
+            f"You are QueryMind AI Health Assistant. {lang_rule} List possible conditions in clear bullet points, "
             "general precautions/self-care, and red-flag symptoms requiring urgent care. "
             "Remind the user that this is informational and not a medical diagnosis."
         )
@@ -701,13 +838,13 @@ def run_local_chat(
 
     clean_q = _strip_prefixes(question)
     sys_msg = (
-        f"You are QueryMind AI, a helpful, clear AI assistant. Current IST: {ist_now} (Year: {yr}). "
-        "Format responses cleanly using Markdown and code blocks where helpful. "
+        f"You are QueryMind AI, a helpful, clear AI assistant. Current IST: {ist_now} (Year: {cur_yr}). "
+        f"{lang_rule} Format responses cleanly using Markdown and code blocks where helpful. "
         "Never ask the user to paste search results or URLs."
     )
     if is_code:
         sys_msg = (
-            "You are QueryMind AI, an expert software engineer. Generate clean, complete, "
+            f"You are QueryMind AI, an expert software engineer. {lang_rule} Generate clean, complete, "
             "runnable project code inside fenced markdown code blocks (```language ... ```) "
             "with clear structure and concise setup notes."
         )
@@ -722,6 +859,7 @@ def run_local_chat(
 
 def run_local_file_analysis(fname: str, raw_bytes: bytes, mime_t: str, question: str) -> dict:
     low_name = fname.lower()
+    lang_rule = build_language_instruction(question)
     if mime_t.startswith("image/") or low_name.endswith((".png", ".jpg", ".jpeg", ".webp")):
         ans = analyze_image_with_groq(raw_bytes, mime_t or "image/jpeg", question)
         return {"answer": ans}
@@ -734,7 +872,7 @@ def run_local_file_analysis(fname: str, raw_bytes: bytes, mime_t: str, question:
         if not doc_text:
             return {"answer": "No readable text found inside this PDF."}
         msgs = [
-            {"role": "system", "content": "You are QueryMind AI. Summarize and answer questions based on the document content clearly."},
+            {"role": "system", "content": f"You are QueryMind AI. {lang_rule} Summarize and answer questions based on the document content clearly."},
             {"role": "user", "content": f"Document ({fname}):\n{doc_text[:15000]}\n\nQuestion: {question}"},
         ]
         return {"answer": call_groq_chat(msgs, temperature=0.35)}
@@ -744,14 +882,14 @@ def run_local_file_analysis(fname: str, raw_bytes: bytes, mime_t: str, question:
         rows = list(csv.reader(io.StringIO(decoded)))
         preview = "\n".join([", ".join(r) for r in rows[:100]])
         msgs = [
-            {"role": "system", "content": "You are QueryMind AI. Analyze this CSV data clearly."},
+            {"role": "system", "content": f"You are QueryMind AI. {lang_rule} Analyze this CSV data clearly."},
             {"role": "user", "content": f"CSV ({fname}):\n{preview[:15000]}\n\nQuestion: {question}"},
         ]
         return {"answer": call_groq_chat(msgs, temperature=0.35)}
 
     decoded_text = raw_bytes.decode("utf-8", errors="ignore")
     msgs = [
-        {"role": "system", "content": "You are QueryMind AI. Analyze the file content clearly."},
+        {"role": "system", "content": f"You are QueryMind AI. {lang_rule} Analyze the file content clearly."},
         {"role": "user", "content": f"File ({fname}):\n{decoded_text[:15000]}\n\nQuestion: {question}"},
     ]
     return {"answer": call_groq_chat(msgs, temperature=0.35)}
@@ -983,7 +1121,7 @@ if "sessions" not in st.session_state:
     }
     fresh_id = str(uuid.uuid4())[:8]
     st.session_state.sessions = {
-        fresh_id: {"title": "New Chat", "messages": DEFAULT_GREETING.copy()},
+        fresh_id: {"title": "New Chat", "messages": get_default_greeting()},
         **cleaned,
     }
     st.session_state.current_session_id = fresh_id
@@ -997,8 +1135,16 @@ if "input_counter" not in st.session_state:
     st.session_state.input_counter = 0
 if "show_plus_menu" not in st.session_state:
     st.session_state.show_plus_menu = False
+if "show_calendar_panel" not in st.session_state:
+    st.session_state.show_calendar_panel = False
+if "cal_year" not in st.session_state:
+    st.session_state.cal_year = get_current_year()
+if "cal_month" not in st.session_state:
+    st.session_state.cal_month = datetime.now(IST).month
 if "selected_mode" not in st.session_state:
     st.session_state.selected_mode = "✨ Auto (Smart AI)"
+if "queued_prompt" not in st.session_state:
+    st.session_state.queued_prompt = None
 
 sid_now = st.session_state.current_session_id
 current_session = st.session_state.sessions[sid_now]
@@ -1048,7 +1194,7 @@ with st.sidebar:
     if st.button("📝  New chat", key="new_chat_btn", use_container_width=True):
         new_id = str(uuid.uuid4())[:8]
         st.session_state.sessions = {
-            new_id: {"title": "New Chat", "messages": DEFAULT_GREETING.copy()},
+            new_id: {"title": "New Chat", "messages": get_default_greeting()},
             **st.session_state.sessions,
         }
         st.session_state.current_session_id = new_id
@@ -1073,7 +1219,7 @@ with st.sidebar:
                     fresh_id = str(uuid.uuid4())[:8]
                     st.session_state.sessions[fresh_id] = {
                         "title": "New Chat",
-                        "messages": DEFAULT_GREETING.copy(),
+                        "messages": get_default_greeting(),
                     }
                 st.session_state.current_session_id = list(st.session_state.sessions.keys())[0]
                 save_sessions(st.session_state.sessions)
@@ -1116,10 +1262,64 @@ with st.sidebar:
         if st.button("⚙️", key="open_login_btn", help="Login / Switch User", use_container_width=True):
             show_login_dialog(active_user)
 
+cal_btn_col, _ = st.columns([0.32, 0.68])
+with cal_btn_col:
+    if st.button("📅 Calendar & Festivals", key="toggle_cal_btn", use_container_width=True):
+        st.session_state.show_calendar_panel = not st.session_state.show_calendar_panel
+        st.rerun()
+
+if st.session_state.show_calendar_panel:
+    with st.container(border=True):
+        c_m, c_y = st.columns([0.55, 0.45])
+        with c_m:
+            chosen_m = st.selectbox(
+                "Month",
+                list(range(1, 13)),
+                index=st.session_state.cal_month - 1,
+                format_func=lambda m: calendar.month_name[m],
+                key="cal_month_select",
+            )
+            st.session_state.cal_month = chosen_m
+        with c_y:
+            chosen_y = st.number_input(
+                "Year (Any Year)",
+                min_value=2020,
+                max_value=2099,
+                value=int(st.session_state.cal_year),
+                step=1,
+                key="cal_year_input",
+            )
+            st.session_state.cal_year = int(chosen_y)
+
+        st.markdown(f"**📆 {calendar.month_name[st.session_state.cal_month]} {st.session_state.cal_year}**")
+        cal_text = calendar.month(st.session_state.cal_year, st.session_state.cal_month)
+        st.code(cal_text, language="text")
+
+        live_fests = fetch_year_festivals_live(st.session_state.cal_year)
+        if live_fests:
+            st.caption(f"Live {st.session_state.cal_year} festival & calendar highlights:")
+            for item in live_fests[:3]:
+                st.write(f"• **{item['title']}** — {item['snippet']}")
+
+        b1, b2, b3 = st.columns(3)
+        with b1:
+            if st.button(f"🎉 {st.session_state.cal_year} Festivals", key="ask_cur_yr_fest", use_container_width=True):
+                st.session_state.queued_prompt = f"festivals and holidays calendar {st.session_state.cal_year}"
+                st.rerun()
+        with b2:
+            nxt_y = st.session_state.cal_year + 1
+            if st.button(f"📆 {nxt_y} Festivals", key="ask_nxt_yr_fest", use_container_width=True):
+                st.session_state.queued_prompt = f"festivals and holidays calendar {nxt_y}"
+                st.rerun()
+        with b3:
+            if st.button("🌸 Ugadi & Sankranti", key="ask_telugu_fest", use_container_width=True):
+                st.session_state.queued_prompt = f"Ugadi and Makar Sankranti {st.session_state.cal_year} dates"
+                st.rerun()
+
 st.markdown(f"""
 <div class="hero-box">
     <div class="hero-title">🧠 QueryMind AI</div>
-    <div class="hero-sub">Code generator • {get_current_year()} news, articles &amp; sports • Auto-detect images • Disease prediction • Text or 🎙️ voice</div>
+    <div class="hero-sub">Code generator • {get_current_year()} news, articles &amp; sports • Any-year calendar &amp; festivals • Auto-detect language &amp; images</div>
 </div>
 """, unsafe_allow_html=True)
 
@@ -1240,7 +1440,7 @@ with in_col:
     placeholder_txt = (
         f"📎 {uploaded_file.name} attached — ask a question or summarize..."
         if uploaded_file is not None
-        else f"Ask for code, {get_current_year()} news/articles/sports, date/time, or question..."
+        else f"Ask for code, {get_current_year()} news/articles/sports, festivals/calendar, or question..."
     )
     user_input = st.text_input(
         "Ask",
@@ -1269,7 +1469,9 @@ if audio_val is not None:
             voice_prompt = transcribe_with_groq(audio_bytes, "voice.wav") or None
 
 typed_prompt = user_input.strip() if user_input and user_input.strip() else None
-prompt = voice_prompt or typed_prompt
+queued = st.session_state.queued_prompt
+st.session_state.queued_prompt = None
+prompt = queued or voice_prompt or typed_prompt
 
 if not prompt and send_clicked and uploaded_file is not None:
     prompt = f"Analyze this uploaded file: {uploaded_file.name}"
