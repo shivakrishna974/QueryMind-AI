@@ -34,6 +34,15 @@ BROWSER_UA = (
     "AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36"
 )
 
+_YEAR_FESTIVAL_CACHE: dict[tuple[int, str], tuple[float, list[dict[str, str]]]] = {}
+FESTIVAL_CACHE_TTL_SEC = 6 * 3600  # 6 hours
+
+FESTIVAL_NO_GUESS_RULE = (
+    " Use ONLY dates explicitly present in the provided search results. "
+    "If a festival's exact date or tithi is not confirmed in the results, mark it as "
+    "'Verify official Panchang / AP & Telangana Gazette' instead of guessing."
+)
+
 
 def _read_env_value(key_name: str) -> str:
     """Read a key from os.environ or local .env file (handles UTF-8 BOM & quotes)."""
@@ -76,6 +85,17 @@ def get_current_ist_str() -> str:
 
 def get_current_year() -> int:
     return datetime.now(IST).year
+
+
+def extract_target_year(text: str) -> int:
+    """Extract requested 4-digit year (e.g. 2026, 2027, 2028) or fall back to current IST year."""
+    m = re.search(r"\b(20\d{2})\b", text or "")
+    if m:
+        try:
+            return int(m.group(1))
+        except ValueError:
+            pass
+    return get_current_year()
 
 
 def detect_language_mode(text: str) -> str:
@@ -123,6 +143,19 @@ def is_code_request(text: str, selected_tool: str = "") -> bool:
     return any(re.search(rf"\b{re.escape(w)}\b", low) for w in code_words)
 
 
+def is_calendar_festival_query(text: str, selected_tool: str = "") -> bool:
+    if selected_tool == "Calendar & Festivals":
+        return True
+    low = (text or "").lower()
+    cal_words = [
+        "calendar", "calender", "festival", "festivals", "panduga", "pandugalu",
+        "holiday", "holidays", "panchangam", "sankranti", "ugadi", "dasara",
+        "dussehra", "diwali", "deepavali", "shivaratri", "vinayaka", "chavithi",
+        "ram navami", "holi", "christmas", "eid"
+    ]
+    return any(re.search(rf"\b{re.escape(w)}\b", low) for w in cal_words)
+
+
 def is_fresh_topic_query(text: str, selected_tool: str = "") -> bool:
     """Detect news, articles, sports, scores, rankings, or current year updates."""
     if selected_tool == "Deep Web & Image Search":
@@ -139,8 +172,8 @@ def is_fresh_topic_query(text: str, selected_tool: str = "") -> bool:
     return any(re.search(rf"\b{re.escape(w)}\b", low) for w in fresh_words)
 
 
-def build_year_scoped_search_query(text: str) -> str:
-    yr = get_current_year()
+def build_year_scoped_search_query(text: str, year: int | None = None) -> str:
+    yr = year or extract_target_year(text)
     clean = re.sub(r"\bartics\b", "articles", (text or "").strip(), flags=re.IGNORECASE)
     if str(yr) not in clean:
         return f"{clean} {yr}".strip()
@@ -332,13 +365,11 @@ def search_web(query: str, max_results: int = 5) -> list[dict[str, str]]:
     }
     results: list[dict[str, str]] = []
 
-    # 1. Google News RSS for fresh current-year headlines, articles & sports
     for rss_hit in _search_google_news_rss(query, max_results=max_results):
         results.append(rss_hit)
         if len(results) >= max_results:
             return results
 
-    # 2. DuckDuckGo HTML fallback
     try:
         resp = requests.post(
             "https://html.duckduckgo.com/html/",
@@ -358,7 +389,6 @@ def search_web(query: str, max_results: int = 5) -> list[dict[str, str]]:
     except requests.RequestException:
         pass
 
-    # 3. DuckDuckGo Instant Answer JSON fallback
     if not results:
         try:
             ddg_json = requests.get(
@@ -386,6 +416,64 @@ def search_web(query: str, max_results: int = 5) -> list[dict[str, str]]:
             pass
 
     return results[:max_results]
+
+
+def fetch_year_festivals_live(year: int, region: str = "telugu") -> list[dict[str, str]]:
+    """Fetch festival/holiday listings with TTL, noise filtering, and no caching of empty/bad results."""
+    yr = int(year)
+    cache_key = (yr, (region or "telugu").strip().lower())
+    now_ts = datetime.now(timezone.utc).timestamp()
+
+    cached = _YEAR_FESTIVAL_CACHE.get(cache_key)
+    if cached and (now_ts - cached[0]) < FESTIVAL_CACHE_TTL_SEC:
+        return cached[1]
+
+    queries = [
+        f"Telugu festivals calendar {yr} dates",
+        f"Andhra Pradesh Telangana government holidays {yr}",
+        f"Hindu festivals {yr} drikpanchang",
+    ]
+
+    collected: list[dict[str, str]] = []
+    seen_titles: set[str] = set()
+
+    for q in queries:
+        hits = search_web(q, max_results=4)
+        for h in hits:
+            title = (h.get("title") or "").strip()
+            snippet = (h.get("snippet") or "").strip()
+            url = (h.get("url") or "").strip()
+            norm_t = re.sub(r"\W+", "", title.lower())
+            if not title or norm_t in seen_titles:
+                continue
+
+            hay = f"{title} {snippet}".lower()
+            has_topic = any(
+                k in hay
+                for k in (
+                    "festival", "holiday", "panchang", "ugadi", "sankranti",
+                    "pongal", "dasara", "dussehra", "diwali", "deepavali",
+                    "shivaratri", "vinayaka", "holi", "ram navami", "gazette",
+                )
+            )
+            if str(yr) not in hay and not has_topic:
+                continue
+
+            seen_titles.add(norm_t)
+            collected.append({
+                "title": title[:110],
+                "snippet": snippet[:220],
+                "url": url,
+            })
+        if len(collected) >= 6:
+            break
+
+    if collected:
+        if len(_YEAR_FESTIVAL_CACHE) > 40:
+            _YEAR_FESTIVAL_CACHE.clear()
+        _YEAR_FESTIVAL_CACHE[cache_key] = (now_ts, collected[:6])
+
+    return collected[:6]
 
 
 def _normalize_image_query(raw_query: str) -> str:
@@ -563,9 +651,14 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
 def should_auto_detect_image(question: str, selected_tool: str = "") -> bool:
     if selected_tool == "Find & Show Images":
         return True
-    if selected_tool in ("Disease Prediction", "Code & Reasoning Helper", "Astrology"):
+    if selected_tool in ("Disease Prediction", "Code & Reasoning Helper", "Astrology", "Calendar & Festivals"):
         return False
-    if is_code_request(question, selected_tool) or is_astrology_query(question, selected_tool) or is_fresh_topic_query(question, selected_tool):
+    if (
+        is_code_request(question, selected_tool)
+        or is_astrology_query(question, selected_tool)
+        or is_calendar_festival_query(question, selected_tool)
+        or is_fresh_topic_query(question, selected_tool)
+    ):
         return False
 
     raw = (question or "").strip()
@@ -718,27 +811,49 @@ def api_image_post():
     return jsonify({"query": _normalize_image_query(q), "images": imgs, "urls": urls})
 
 
+@app.route("/api/festivals", methods=["GET"])
+def api_festivals():
+    yr = extract_target_year(request.args.get("year") or "")
+    festivals = fetch_year_festivals_live(yr)
+    return jsonify({"year": yr, "festivals": festivals})
+
+
 @app.route("/api/chat", methods=["POST"])
 def api_chat():
     payload = request.get_json(silent=True) or {}
     q = (payload.get("prompt") or "").strip()
     if not q:
         return jsonify({"error": "Missing 'prompt'"}), 400
-    yr = get_current_year()
+    cur_yr = get_current_year()
+    target_yr = extract_target_year(q)
     sys_msg = (
         f"You are QueryMind AI. Current IST date & time: {get_current_ist_str()} "
-        f"(Active Year: {yr}). {build_language_instruction(q)} "
+        f"(Current Year: {cur_yr}, Target Year: {target_yr}). {build_language_instruction(q)} "
         "Never ask the user to paste search results or URLs."
     )
     effective_q = q
-    if is_fresh_topic_query(q):
-        hits = search_web(build_year_scoped_search_query(q), max_results=5)
+    if is_calendar_festival_query(q):
+        f_hits = fetch_year_festivals_live(target_yr)
+        if f_hits:
+            ctx = "\n".join([f"- {h['title']}: {h['snippet']} ({h['url']})" for h in f_hits])
+            effective_q = f"{q}\n\n{target_yr} Calendar & Festivals live search results:\n{ctx}"
+        else:
+            effective_q = (
+                f"{q}\n\nNo verified {target_yr} festival date table was returned in live search. "
+                "Do NOT guess exact dates; list the festivals and mark dates as 'Verify official Panchang / Gazette'."
+            )
+        sys_msg += (
+            f" Provide {target_yr} festival highlights and calendar details in clean bullet points."
+            + FESTIVAL_NO_GUESS_RULE
+        )
+    elif is_fresh_topic_query(q):
+        hits = search_web(build_year_scoped_search_query(q, target_yr), max_results=5)
         if hits:
             ctx = "\n".join([f"- {h['title']}: {h['snippet']} ({h['url']})" for h in hits])
-            effective_q = f"{q}\n\nLatest {yr} live search results:\n{ctx}"
+            effective_q = f"{q}\n\nLatest {target_yr} live search results:\n{ctx}"
         else:
-            effective_q = f"{q} (Answer directly with the latest {yr} updates without asking for links.)"
-        sys_msg += f" Summarize the {yr} updates directly in clean bullet points."
+            effective_q = f"{q} (Answer directly with the latest {target_yr} updates without asking for links.)"
+        sys_msg += f" Summarize the {target_yr} updates directly in clean bullet points."
     ans, model_used = call_groq(sys_msg, effective_q)
     return jsonify({"answer": ans, "model": model_used})
 
@@ -1317,7 +1432,7 @@ UI_TPL = """<!DOCTYPE html>
 
     <div class="hero-box">
       <div class="hero-title">🧠 QueryMind AI</div>
-      <div class="hero-sub">Code generator • Live year news, articles &amp; sports • Auto-detect browser images • Astrology &amp; disease prediction</div>
+      <div class="hero-sub">Code generator • Live year news, articles &amp; sports • Any-year calendar &amp; festivals • Astrology &amp; disease prediction</div>
     </div>
 
     <div class="divider"></div>
@@ -1328,7 +1443,7 @@ UI_TPL = """<!DOCTYPE html>
       {% endif %}
       <div class="bot-bubble">
         <div class="bot-badge">🧠</div>
-        <div class="bot-content" id="answerBox">{{ (answer_html or "Hi! This is <b>QueryMind AI</b>. Ask for code, latest news/articles/sports, astrology, or any question.") | safe }}</div>
+        <div class="bot-content" id="answerBox">{{ (answer_html or "Hi! This is <b>QueryMind AI</b>. Ask for code, latest news/articles/sports, any-year calendar/festivals, astrology, or any question.") | safe }}</div>
       </div>
 
       {% if web_images %}
@@ -1361,7 +1476,7 @@ UI_TPL = """<!DOCTYPE html>
         <div>
           <div class="plus-sec-title">🛠️ Choose QueryMind AI Tool</div>
           <div class="tool-radio-list">
-            {% set tools = ["Auto (Smart AI)", "Astrology", "Disease Prediction", "Deep Web & Image Search", "Find & Show Images", "Code & Reasoning Helper"] %}
+            {% set tools = ["Auto (Smart AI)", "Calendar & Festivals", "Astrology", "Disease Prediction", "Deep Web & Image Search", "Find & Show Images", "Code & Reasoning Helper"] %}
             {% for t in tools %}
             <label class="tool-radio-item">
               <input type="radio" name="selected_tool" value="{{ t }}" {% if selected_tool == t %}checked{% endif %}>
@@ -1379,7 +1494,7 @@ UI_TPL = """<!DOCTYPE html>
           class="pill-input"
           type="text"
           name="prompt"
-          placeholder="Ask for code, news/articles/sports, astrology, or any question..."
+          placeholder="Ask for code, news/articles/sports, any-year festivals/calendar, astrology, or any question..."
           autocomplete="off"
         >
         <button type="button" class="mic-btn" onclick="startVoiceInput()" title="Voice input">🎙️</button>
@@ -1536,10 +1651,11 @@ def home():
                     else f"No matching images found for **{clean_q}**."
                 )
             else:
-                yr = get_current_year()
+                cur_yr = get_current_year()
+                target_yr = extract_target_year(q)
                 sys_prompt = (
                     f"You are QueryMind AI. Current IST date & time: {get_current_ist_str()} "
-                    f"(Active Year: {yr}). {build_language_instruction(q)} "
+                    f"(Current Year: {cur_yr}, Target Year: {target_yr}). {build_language_instruction(q)} "
                     "Always answer directly; never ask the user to paste search results or URLs."
                 )
                 effective_q = q
@@ -1548,9 +1664,23 @@ def home():
                         " You are an expert software engineer. Generate clean, complete, runnable project code "
                         "inside fenced markdown code blocks (```language ... ```) with brief, clear setup notes."
                     )
+                elif is_calendar_festival_query(q, selected_tool):
+                    f_hits = fetch_year_festivals_live(target_yr)
+                    if f_hits:
+                        ctx = "\n".join([f"- {h['title']}: {h['snippet']} ({h['url']})" for h in f_hits])
+                        effective_q = f"{q}\n\n{target_yr} Calendar & Festivals live search results:\n{ctx}"
+                    else:
+                        effective_q = (
+                            f"{q}\n\nNo verified {target_yr} festival date table was returned in live search. "
+                            "Do NOT guess exact dates; list the festivals and mark dates as 'Verify official Panchang / Gazette'."
+                        )
+                    sys_prompt += (
+                        f" Provide {target_yr} festival highlights and calendar details in clean bullet points."
+                        + FESTIVAL_NO_GUESS_RULE
+                    )
                 elif is_astrology_query(q, selected_tool):
                     sys_prompt += (
-                        f" Act as QueryMind AI Astrology Guide for {yr}. Provide insights on rashulu/zodiac, "
+                        f" Act as QueryMind AI Astrology Guide for {target_yr}. Provide insights on rashulu/zodiac, "
                         "nakshatras, planetary influences, and traditional guidance clearly while noting that "
                         "astrology is for general reflection."
                     )
@@ -1560,17 +1690,17 @@ def home():
                         "general self-care precautions, and urgent red-flag symptoms. Note that this is informational only."
                     )
                 elif is_fresh_topic_query(q, selected_tool):
-                    web_hits = search_web(build_year_scoped_search_query(q), max_results=5)
+                    web_hits = search_web(build_year_scoped_search_query(q, target_yr), max_results=5)
                     if web_hits:
                         ctx = "\n".join([f"- {h['title']}: {h['snippet']} ({h['url']})" for h in web_hits])
-                        effective_q = f"{q}\n\nLatest {yr} live search results:\n{ctx}"
+                        effective_q = f"{q}\n\nLatest {target_yr} live search results:\n{ctx}"
                     else:
                         effective_q = (
-                            f"{q}\n\nProvide a direct, well-structured {yr} summary in concise bullet points "
+                            f"{q}\n\nProvide a direct, well-structured {target_yr} summary in concise bullet points "
                             "without asking the user to supply links or search results."
                         )
                     sys_prompt += (
-                        f" Provide up-to-date {yr} information for news, articles, or sports directly in clean bullet points."
+                        f" Provide up-to-date {target_yr} information for news, articles, or sports directly in clean bullet points."
                     )
 
                 ans, model_used = call_groq(sys_prompt, effective_q)
