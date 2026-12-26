@@ -490,6 +490,7 @@ def _normalize_image_query(raw_query: str) -> str:
     fixed = re.sub(r"\bartics\b", "articles", raw_query, flags=re.IGNORECASE)
     fixed = re.sub(r"\bimaages\b", "images", fixed, flags=re.IGNORECASE)
     fixed = re.sub(r"\bsun\s+raise\b", "sunrise", fixed, flags=re.IGNORECASE)
+    fixed = re.sub(r"\bsunrises\b", "sunrise sky", fixed, flags=re.IGNORECASE)
 
     stripped = re.sub(
         r"\b(image|images|eimages|photo|photos|picture|pictures|wallpaper|wallpapers|pic|pics|show|me|please|find|search|for|more|another|next|different|new|some|with|in|of|kavali|ivvu|cheyyi|pettu)\b",
@@ -551,10 +552,10 @@ def fetch_image_bytes_server(url: str) -> bytes | None:
 
 
 def _score_and_pick_images(candidates: list[dict[str, str]], clean_q: str, limit: int = 3) -> list[dict[str, str]]:
-    """Prefer subject-matching images and penalize city/country street/landmark photos."""
+    """Prefer subject-matching images, reject zero-match noise, and penalize city/country labels."""
     q_words = [
         w.lower() for w in re.findall(r"[a-z0-9]+", clean_q.lower())
-        if len(w) > 1 and w.lower() not in {"nature", "scenery", "aesthetic", "warm", "sunlight"}
+        if len(w) > 2 and w.lower() not in {"nature", "scenery", "aesthetic", "warm", "sunlight", "images", "image"}
     ]
     scored: list[tuple[int, float, dict[str, str]]] = []
     seen_urls: set[str] = set()
@@ -571,6 +572,10 @@ def _score_and_pick_images(candidates: list[dict[str, str]], clean_q: str, limit
         word_hits = sum(1 for w in q_words if w in hay)
         place_penalty = -3 if (tokens & _CITY_COUNTRY_NOISE) else 0
         final_score = word_hits + place_penalty
+
+        # Reject completely unrelated images (e.g. cats when searching for sunrise)
+        if q_words and word_hits == 0:
+            continue
 
         cleaned_item = dict(item)
         if tokens & _CITY_COUNTRY_NOISE:
@@ -742,7 +747,7 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
     items: list[dict[str, str]] = []
     existing_urls: set[str] = set()
 
-    for fetcher in (_search_openverse_browser_images, _search_bing_server_images, _search_ddg_browser_images, _search_unsplash_images):
+    for fetcher in (_search_bing_server_images, _search_openverse_browser_images, _search_ddg_browser_images, _search_unsplash_images):
         if len(items) >= cap:
             break
         for it in fetcher(term, limit=cap - len(items)):
@@ -755,9 +760,9 @@ def search_sources_images(query: str, limit: int = 3) -> list[dict[str, str]]:
 
     if not items:
         low = (query or "").lower()
-        fallbacks = ("sunrise flowers", "morning sky", "nature") if ("morning" in low or "greeting" in low) else ("nature scenery", "flowers")
+        fallbacks = ("sunrise flowers", "morning sky", "nature") if ("morning" in low or "greeting" in low or "sunrise" in low) else ("nature scenery", "flowers")
         for fb in fallbacks:
-            for fetcher in (_search_openverse_browser_images, _search_bing_server_images):
+            for fetcher in (_search_bing_server_images, _search_openverse_browser_images):
                 for it in fetcher(fb, limit=cap - len(items)):
                     u = it.get("img_url", "")
                     if u and u not in existing_urls:
